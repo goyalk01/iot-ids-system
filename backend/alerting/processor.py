@@ -1,0 +1,301 @@
+"""
+Alert Processing Module
+=======================
+Merges alerts from both detection engines (Snort signature + ML anomaly),
+classifies severity, deduplicates, and persists to the database.
+
+Responsibilities
+----------------
+* Receive ``DetectionResult`` from ML detector
+* Receive ``SnortAlert`` from Snort manager
+* Normalise into a unified ``Alert`` DB record
+* Classify severity (low / medium / high / critical)
+* De-duplicate within a configurable time window
+* Persist to database
+* Forward alerts to the notification system
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import logging
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+from backend.database.models import Alert as AlertModel, get_session, init_db, session_scope
+from backend.detection.ml_detector import DetectionResult
+from backend.detection.snort_detector import SnortAlert
+
+logger = logging.getLogger("ids.alerting")
+
+
+# ---------------------------------------------------------------------------
+# Alert severity mapping
+# ---------------------------------------------------------------------------
+_ML_SEVERITY_MAP: Dict[str, str] = {
+    "DDoS": "critical",
+    "DoS Hulk": "critical",
+    "DoS GoldenEye": "critical",
+    "DoS slowloris": "high",
+    "DoS Slowhttptest": "high",
+    "FTP-Patator": "high",
+    "SSH-Patator": "high",
+    "Bot": "high",
+    "Infiltration": "critical",
+    "Web Attack": "high",
+    "Heartbleed": "critical",
+    "PortScan": "medium",
+    "BENIGN": "low",
+}
+
+
+def classify_severity(
+    attack_type: str, confidence: float = 0.0, priority: int = 0
+) -> str:
+    """Determine alert severity from attack type, confidence, and Snort priority."""
+    # Snort priority takes precedence if available
+    if priority:
+        if priority <= 1:
+            return "critical"
+        if priority == 2:
+            return "high"
+        if priority == 3:
+            return "medium"
+        return "low"
+
+    # ML-based severity
+    base = _ML_SEVERITY_MAP.get(attack_type, "medium")
+    # Upgrade severity if confidence is very high
+    if confidence >= 0.95 and base == "medium":
+        return "high"
+    if confidence >= 0.99 and base == "high":
+        return "critical"
+    return base
+
+
+# ---------------------------------------------------------------------------
+# Dedup cache
+# ---------------------------------------------------------------------------
+class _DedupCache:
+    """LRU-style deduplication cache with expiry."""
+
+    def __init__(self, max_size: int = 5_000, ttl: float = 30.0) -> None:
+        self._cache: OrderedDict[str, float] = OrderedDict()
+        self._max_size = max_size
+        self._ttl = ttl
+
+    def is_duplicate(self, key: str) -> bool:
+        now = time.time()
+        # Purge expired entries
+        while self._cache:
+            oldest_key, oldest_ts = next(iter(self._cache.items()))
+            if now - oldest_ts > self._ttl:
+                self._cache.pop(oldest_key)
+            else:
+                break
+
+        if key in self._cache:
+            return True
+
+        self._cache[key] = now
+        if len(self._cache) > self._max_size:
+            self._cache.popitem(last=False)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Alert Processor
+# ---------------------------------------------------------------------------
+class AlertProcessor:
+    """
+    Central alert processing engine.
+
+    Usage::
+
+        processor = AlertProcessor()
+        processor.on_alert(my_notification_callback)
+
+        # From ML detector
+        processor.process_ml_result(result, src_ip, dst_ip)
+
+        # From Snort
+        processor.process_snort_alert(snort_alert)
+    """
+
+    def __init__(
+        self,
+        dedup_ttl: float = 30.0,
+        store_benign: bool = False,
+    ) -> None:
+        self._dedup = _DedupCache(ttl=dedup_ttl)
+        self._callbacks: List[Callable[[Dict[str, Any]], None]] = []
+        self._store_benign = store_benign
+        self._stats = {
+            "total_processed": 0,
+            "attacks_detected": 0,
+            "duplicates_skipped": 0,
+            "db_writes": 0,
+        }
+        init_db()
+
+    # ---- callbacks --------------------------------------------------------
+    def on_alert(self, callback: Callable[[Dict[str, Any]], None]) -> None:
+        """Register a callback invoked for every new non-duplicate alert."""
+        self._callbacks.append(callback)
+
+    def _notify(self, alert_dict: Dict[str, Any]) -> None:
+        for cb in self._callbacks:
+            try:
+                cb(alert_dict)
+            except Exception as exc:
+                logger.error("Alert callback error: %s", exc)
+
+    # ---- dedup key --------------------------------------------------------
+    @staticmethod
+    def _dedup_key(
+        src_ip: str, dst_ip: str, attack_type: str, method: str
+    ) -> str:
+        raw = f"{src_ip}|{dst_ip}|{attack_type}|{method}"
+        return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+    # ---- ML alerts --------------------------------------------------------
+    def process_ml_result(
+        self,
+        result: DetectionResult,
+        source_ip: str = "0.0.0.0",
+        destination_ip: str = "0.0.0.0",
+        source_port: int = 0,
+        destination_port: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        """Process an ML detection result into the alert pipeline."""
+        self._stats["total_processed"] += 1
+
+        if not result.is_attack and not self._store_benign:
+            return None
+
+        self._stats["attacks_detected"] += 1
+        severity = classify_severity(result.label, result.confidence)
+
+        key = self._dedup_key(source_ip, destination_ip, result.label, "ml")
+        if self._dedup.is_duplicate(key):
+            self._stats["duplicates_skipped"] += 1
+            return None
+
+        alert_dict = {
+            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+            "source_ip": source_ip,
+            "destination_ip": destination_ip,
+            "source_port": source_port,
+            "destination_port": destination_port,
+            "attack_type": result.label,
+            "detection_method": "ml",
+            "severity": severity,
+            "confidence_score": result.confidence,
+            "description": (
+                f"ML model '{result.model_name}' detected {result.label} "
+                f"with {result.confidence:.2%} confidence"
+            ),
+        }
+
+        self._persist(alert_dict)
+        self._notify(alert_dict)
+        return alert_dict
+
+    # ---- Snort alerts -----------------------------------------------------
+    def process_snort_alert(self, alert: SnortAlert) -> Optional[Dict[str, Any]]:
+        """Process a Snort alert into the pipeline."""
+        self._stats["total_processed"] += 1
+        self._stats["attacks_detected"] += 1
+
+        severity = classify_severity(
+            alert.signature_name, priority=alert.priority
+        )
+
+        key = self._dedup_key(
+            alert.source_ip, alert.destination_ip,
+            alert.signature_name, "snort",
+        )
+        if self._dedup.is_duplicate(key):
+            self._stats["duplicates_skipped"] += 1
+            return None
+
+        alert_dict = {
+            "timestamp": alert.timestamp,
+            "source_ip": alert.source_ip,
+            "destination_ip": alert.destination_ip,
+            "source_port": alert.source_port,
+            "destination_port": alert.destination_port,
+            "attack_type": alert.signature_name,
+            "detection_method": "snort",
+            "severity": severity,
+            "confidence_score": 1.0,
+            "description": (
+                f"Snort signature [{alert.signature_id}] "
+                f"{alert.classification} (priority {alert.priority})"
+            ),
+        }
+
+        self._persist(alert_dict)
+        self._notify(alert_dict)
+        return alert_dict
+
+    # ---- persistence ------------------------------------------------------
+    def _persist(self, alert_dict: Dict[str, Any]) -> None:
+        """Write alert to the database."""
+        try:
+            with session_scope() as session:
+                record = AlertModel(
+                    source_ip=alert_dict["source_ip"],
+                    destination_ip=alert_dict["destination_ip"],
+                    source_port=alert_dict.get("source_port", 0),
+                    destination_port=alert_dict.get("destination_port", 0),
+                    attack_type=alert_dict["attack_type"],
+                    detection_method=alert_dict["detection_method"],
+                    severity=alert_dict["severity"],
+                    confidence_score=alert_dict.get("confidence_score", 0.0),
+                    description=alert_dict.get("description", ""),
+                    raw_data=json.dumps(alert_dict, default=str),
+                )
+                session.add(record)
+            self._stats["db_writes"] += 1
+        except Exception as exc:
+            logger.error("Failed to persist alert: %s", exc)
+
+    # ---- stats ------------------------------------------------------------
+    @property
+    def stats(self) -> Dict[str, int]:
+        return dict(self._stats)
+
+    def get_recent_alerts(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Query recent alerts from the database."""
+        try:
+            with session_scope() as session:
+                rows = (
+                    session.query(AlertModel)
+                    .order_by(AlertModel.timestamp.desc())
+                    .limit(limit)
+                    .all()
+                )
+                return [
+                    {
+                        "id": r.id,
+                        "timestamp": r.timestamp.isoformat() if r.timestamp else "",
+                        "source_ip": r.source_ip,
+                        "destination_ip": r.destination_ip,
+                        "source_port": r.source_port,
+                        "destination_port": r.destination_port,
+                        "attack_type": r.attack_type,
+                        "detection_method": r.detection_method,
+                        "severity": r.severity,
+                        "confidence_score": r.confidence_score,
+                        "description": r.description,
+                    }
+                    for r in rows
+                ]
+        except Exception as exc:
+            logger.error("Failed to query alerts: %s", exc)
+            return []

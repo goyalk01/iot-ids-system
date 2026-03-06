@@ -1,0 +1,77 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+.history/
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+*.egg
+*.whl
+
+# Testing / Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Type checking / Linting caches
+.mypy_cache/
+.ruff_cache/
+.dmypy.json
+
+# Data files (large)
+data/cicids2017/
+data/pcaps/
+
+# Model artifacts (large binaries)
+ml_pipeline/models/*.pkl
+ml_pipeline/models/*.json
+ml_pipeline/models/*.txt
+ml_pipeline/models/*.png
+
+# Database
+data/*.db
+
+# Logs
+logs/
+
+# Snort runtime
+snort/log/
+snort/alert
+
+# Node modules
+frontend/ids-dashboard/node_modules/
+frontend/ids-dashboard/.next/
+frontend/ids-dashboard/out/
+
+# Node.js debug logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Vercel / Turbo
+.vercel/
+.turbo/
+
+# Environment
+.env
+.env*.local
