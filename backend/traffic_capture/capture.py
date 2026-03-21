@@ -18,6 +18,8 @@ from __future__ import annotations
 import datetime
 import logging
 import random
+import re
+import shlex
 import subprocess
 import threading
 import time
@@ -27,6 +29,8 @@ from queue import Empty, Queue
 from typing import Any, Callable, Dict, Generator, List, Optional
 
 logger = logging.getLogger(__name__)
+
+_IFACE_PATTERN = re.compile(r"^[a-zA-Z0-9_.:-]+$")
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +134,8 @@ class PySharkCapture:
     # ---- public API -------------------------------------------------------
     def start(self) -> None:
         """Begin capturing packets in a background thread."""
+        if not _IFACE_PATTERN.fullmatch(self.interface):
+            raise ValueError(f"Invalid interface name: {self.interface}")
         try:
             import pyshark
         except ImportError:
@@ -215,6 +221,9 @@ class TcpdumpCapture:
 
     def start(self) -> None:
         """Start tcpdump as a subprocess."""
+        if not _IFACE_PATTERN.fullmatch(self.interface):
+            raise ValueError(f"Invalid interface name: {self.interface}")
+
         cmd = [
             "tcpdump",
             "-i", self.interface,
@@ -223,7 +232,7 @@ class TcpdumpCapture:
             "-tt",  # Unix timestamp
         ]
         if self.bpf_filter:
-            cmd.extend(self.bpf_filter.split())
+            cmd.extend(shlex.split(self.bpf_filter))
         if self.pcap_output:
             cmd.extend(["-w", str(self.pcap_output)])
 
@@ -255,7 +264,10 @@ class TcpdumpCapture:
         self._running = False
         if self._process:
             self._process.terminate()
-            self._process.wait(timeout=5)
+            try:
+                self._process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
         logger.info("tcpdump capture stopped.")
 
     @staticmethod

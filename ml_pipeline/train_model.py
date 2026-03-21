@@ -27,18 +27,24 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import logging
+import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import joblib
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.metrics import make_scorer, f1_score
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_validate, train_test_split
 from sklearn.neighbors import KNeighborsClassifier
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import Pipeline as SkPipeline
+from sklearn.preprocessing import StandardScaler
 
 # Project imports
 from ml_pipeline.data_preprocessing import (
@@ -47,6 +53,7 @@ from ml_pipeline.data_preprocessing import (
     load_dataset,
     scale_features,
 )
+from ml_pipeline.decision_policy import DEFAULT_BENIGN_LABELS, tune_thresholds_from_validation
 from ml_pipeline.feature_selection import select_features
 from ml_pipeline.evaluate_model import full_evaluation
 
@@ -57,18 +64,169 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BASE_DIR / "data" / "cicids2017"
 MODEL_DIR = BASE_DIR / "ml_pipeline" / "models"
 
+# Labels below this count are either merged or dropped depending on strategy.
+DEFAULT_MIN_CLASS_COUNT = 20
+
+# Canonical merged class for CICIDS web attacks.
+WEB_ATTACK_CLASS = "Web Attack"
+
+
+def _normalise_label_name(label: str) -> str:
+    """Normalise label strings to make merge rules robust to dataset variants."""
+    txt = str(label).strip().replace("�", "-")
+    txt = re.sub(r"\s+", " ", txt)
+    return txt
+
+
+def _merge_web_attack_variants(label: str) -> str:
+    """Collapse CICIDS web attack variants into one class."""
+    original = _normalise_label_name(label)
+    probe = re.sub(r"[^a-z0-9]+", " ", original.lower()).strip()
+    if "web attack" in probe:
+        return WEB_ATTACK_CLASS
+    if probe in {"xss", "sql injection", "brute force"}:
+        return WEB_ATTACK_CLASS
+    return original
+
+
+def _apply_label_policy(
+    labels: List[str],
+    rare_class_strategy: str,
+    min_class_count: int,
+    merge_web_attacks: bool,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """
+    Apply class-policy rules before encoding/splitting.
+
+    rare_class_strategy:
+        keep  -> keep all classes
+        merge -> merge classes below min_class_count into RARE_ATTACK
+        drop  -> remove samples from classes below min_class_count
+    """
+    labels_processed = [_normalise_label_name(x) for x in labels]
+    if merge_web_attacks:
+        labels_processed = [_merge_web_attack_variants(x) for x in labels_processed]
+
+    counts = Counter(labels_processed)
+    rare = sorted([k for k, v in counts.items() if v < min_class_count])
+    meta: Dict[str, Any] = {
+        "rare_classes": rare,
+        "class_counts_before": dict(sorted(counts.items(), key=lambda kv: kv[0])),
+        "rare_class_strategy": rare_class_strategy,
+    }
+
+    if not rare:
+        meta["rows_dropped"] = 0
+        meta["class_counts_after"] = meta["class_counts_before"]
+        return labels_processed, meta
+
+    if rare_class_strategy == "keep":
+        meta["rows_dropped"] = 0
+        meta["class_counts_after"] = meta["class_counts_before"]
+        return labels_processed, meta
+
+    if rare_class_strategy == "merge":
+        merged = ["RARE_ATTACK" if x in rare else x for x in labels_processed]
+        meta["rows_dropped"] = 0
+        meta["class_counts_after"] = dict(sorted(Counter(merged).items(), key=lambda kv: kv[0]))
+        return merged, meta
+
+    if rare_class_strategy == "drop":
+        marked = ["__DROP__" if x in rare else x for x in labels_processed]
+        kept = [x for x in marked if x != "__DROP__"]
+        meta["rows_dropped"] = len(labels_processed) - len(kept)
+        meta["class_counts_after"] = dict(sorted(Counter(kept).items(), key=lambda kv: kv[0]))
+        return marked, meta
+
+    raise ValueError(f"Unknown rare_class_strategy: {rare_class_strategy}")
+
+
+def _build_resampler(name: str, y_train: np.ndarray, random_state: int):
+    """Create an imbalanced-learn resampler with a safe neighbor count."""
+    if name == "none":
+        return None
+
+    try:
+        from imblearn.combine import SMOTEENN
+        from imblearn.over_sampling import ADASYN, SMOTE
+    except ImportError as exc:
+        raise ImportError(
+            "imbalanced-learn is required for SMOTE/ADASYN/SMOTEENN. "
+            "Install it with: pip install imbalanced-learn"
+        ) from exc
+
+    class_counts = Counter(y_train.tolist())
+    min_count = min(class_counts.values())
+    if min_count < 2:
+        raise ValueError(
+            "Resampling requested but at least one class has <2 samples in training split. "
+            "Use rare_class_strategy='merge' or 'drop', or disable resampling."
+        )
+
+    k_neighbors = max(1, min(5, min_count - 1))
+
+    if name == "smote":
+        return SMOTE(k_neighbors=k_neighbors, random_state=random_state)
+    if name == "adasyn":
+        return ADASYN(n_neighbors=k_neighbors, random_state=random_state)
+    if name == "smoteenn":
+        return SMOTEENN(smote=SMOTE(k_neighbors=k_neighbors, random_state=random_state), random_state=random_state)
+
+    raise ValueError(f"Unknown resampler: {name}")
+
+
+def _cross_validate_training_setup(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    model,
+    resampler_name: str,
+    cv_folds: int,
+    random_state: int,
+) -> Dict[str, float]:
+    """Leakage-safe CV: scaler/resampler/model are all inside the CV pipeline."""
+    steps: List[Tuple[str, Any]] = [("scaler", StandardScaler())]
+
+    if resampler_name != "none":
+        from imblearn.pipeline import Pipeline as ImbPipeline
+
+        resampler = _build_resampler(resampler_name, y_train, random_state)
+        steps.append(("resampler", resampler))
+        steps.append(("model", model))
+        cv_pipeline = ImbPipeline(steps)
+    else:
+        steps.append(("model", model))
+        cv_pipeline = SkPipeline(steps)
+
+    cv = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_state)
+    scoring = {
+        "f1_macro": "f1_macro",
+        "f1_weighted": "f1_weighted",
+        "balanced_accuracy": "balanced_accuracy",
+    }
+    scores = cross_validate(cv_pipeline, X_train, y_train, scoring=scoring, cv=cv, n_jobs=-1)
+
+    return {
+        "cv_f1_macro_mean": round(float(np.mean(scores["test_f1_macro"])), 4),
+        "cv_f1_macro_std": round(float(np.std(scores["test_f1_macro"])), 4),
+        "cv_f1_weighted_mean": round(float(np.mean(scores["test_f1_weighted"])), 4),
+        "cv_balanced_accuracy_mean": round(float(np.mean(scores["test_balanced_accuracy"])), 4),
+    }
+
 
 # ---------------------------------------------------------------------------
 # Model factories
 # ---------------------------------------------------------------------------
 def _build_random_forest(params: Dict[str, Any]) -> RandomForestClassifier:
     return RandomForestClassifier(
-        n_estimators=params.get("n_estimators", 100),
-        max_depth=params.get("max_depth", 20),
-        min_samples_split=params.get("min_samples_split", 5),
+        n_estimators=params.get("n_estimators", 400),
+        max_depth=params.get("max_depth", None),
+        min_samples_split=params.get("min_samples_split", 10),
+        min_samples_leaf=params.get("min_samples_leaf", 2),
+        max_features=params.get("max_features", "sqrt"),
+        bootstrap=params.get("bootstrap", True),
         n_jobs=params.get("n_jobs", -1),
         random_state=params.get("random_state", 42),
-        class_weight="balanced",
+        class_weight=params.get("class_weight", "balanced_subsample"),
     )
 
 
@@ -94,9 +252,11 @@ MODEL_BUILDERS = {
 # ---------------------------------------------------------------------------
 HP_GRIDS = {
     "random_forest": {
-        "n_estimators": [50, 100],
-        "max_depth": [10, 20, None],
-        "min_samples_split": [2, 5],
+        "n_estimators": [300, 500],
+        "max_depth": [20, None],
+        "min_samples_split": [2, 10],
+        "min_samples_leaf": [1, 3],
+        "max_features": ["sqrt", 0.5],
     },
     "knn": {
         "n_neighbors": [3, 5, 7],
@@ -115,6 +275,15 @@ def train(
     top_k_features: int = 30,
     cv_folds: int = 5,
     tune_hyperparams: bool = False,
+    resampler: str = "smote",
+    rare_class_strategy: str = "merge",
+    min_class_count: int = DEFAULT_MIN_CLASS_COUNT,
+    merge_web_attacks: bool = True,
+    class_weight_mode: str = "auto",
+    selection_variance_threshold: float = 0.0,
+    selection_correlation_threshold: float = 0.98,
+    calibration_size: float = 0.15,
+    unknown_label: str = "UNKNOWN",
     sample_frac: Optional[float] = None,
     output_dir: str | Path = MODEL_DIR,
     random_state: int = 42,
@@ -155,73 +324,195 @@ def train(
 
     # 1. Load & clean
     logger.info("=" * 60)
-    logger.info("Step 1/7 – Loading dataset from %s", data_dir)
+    logger.info("Step 1/8 – Loading dataset from %s", data_dir)
     df = load_dataset(data_dir, sample_frac=sample_frac, random_state=random_state)
     df = clean_data(df)
 
-    # 2. Encode labels
-    logger.info("Step 2/7 – Encoding labels")
+    # 2. Label policy + encode labels
+    logger.info("Step 2/8 – Applying label policy and encoding labels")
+    original_labels = df["label"].astype(str).tolist()
+    processed_labels, label_policy = _apply_label_policy(
+        original_labels,
+        rare_class_strategy=rare_class_strategy,
+        min_class_count=min_class_count,
+        merge_web_attacks=merge_web_attacks,
+    )
+
+    if rare_class_strategy == "drop" and label_policy.get("rows_dropped", 0) > 0:
+        keep_mask = [lbl != "__DROP__" for lbl in processed_labels]
+        df = df.loc[keep_mask].copy()
+        processed_labels = [lbl for lbl in processed_labels if lbl != "__DROP__"]
+
+    df["label"] = processed_labels
+
     le_path = output_dir / "label_encoder.pkl"
     df, label_encoder = encode_labels(df, encoder_path=le_path)
 
-    # 3. Feature selection
-    logger.info("Step 3/7 – Selecting features")
-    selected = select_features(df, top_k=top_k_features)
-
-    # Make sure selected features exist in df
-    available = [c for c in selected if c in df.columns]
-    if len(available) < len(selected):
-        logger.warning(
-            "Some selected features not in dataset. Using %d / %d",
-            len(available), len(selected),
-        )
-    selected = available
-
-    X = df[selected].values
+    # 3. Train / test split (before feature selection to avoid leakage)
+    logger.info("Step 3/8 – Train/test split (test=%.0f%%)", test_size * 100)
+    X_df = df.drop(columns=["label"])
     y = df["label"].values
-
-    # 4. Train / test split
-    logger.info("Step 4/7 – Train/test split (test=%.0f%%)", test_size * 100)
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=random_state, stratify=y,
+    X_train_df, X_test_df, y_train, y_test = train_test_split(
+        X_df,
+        y,
+        test_size=test_size,
+        random_state=random_state,
+        stratify=y,
     )
 
-    # 5. Feature scaling
-    logger.info("Step 5/7 – Scaling features")
-    scaler_path = output_dir / "scaler.pkl"
-    X_train, X_test, scaler = scale_features(
-        X_train, X_test, selected, scaler_path=scaler_path,
+    # 4. Feature selection fitted on train only
+    logger.info("Step 4/8 – Selecting features on train split only")
+    train_for_fs = X_train_df.copy()
+    train_for_fs["label"] = y_train
+    selected = select_features(
+        train_for_fs,
+        top_k=top_k_features,
+        variance_threshold=selection_variance_threshold,
+        correlation_threshold=selection_correlation_threshold,
     )
+    selected = [c for c in selected if c in X_train_df.columns]
 
-    # 6. Model training
-    logger.info("Step 6/7 – Training %s model", model_type)
+    X_train_raw = X_train_df[selected].values
+    X_test_raw = X_test_df[selected].values
+
+    # 5. CV diagnostics with leakage-safe pipeline
+    logger.info("Step 5/8 – Running CV diagnostics (macro-focused)")
+    model_params: Dict[str, Any] = {"random_state": random_state}
+
+    if class_weight_mode == "auto":
+        model_params["class_weight"] = None if resampler != "none" else "balanced_subsample"
+    elif class_weight_mode == "none":
+        model_params["class_weight"] = None
+    else:
+        model_params["class_weight"] = class_weight_mode
+
     builder = MODEL_BUILDERS.get(model_type)
     if builder is None:
         raise ValueError(f"Unknown model type: {model_type}. Choose from {list(MODEL_BUILDERS)}")
 
+    base_for_cv = builder(model_params)
+    cv_metrics = _cross_validate_training_setup(
+        X_train_raw,
+        y_train,
+        model=base_for_cv,
+        resampler_name=resampler,
+        cv_folds=cv_folds,
+        random_state=random_state,
+    )
+
+    # 6. Hyper-parameter search (optional), scoring by macro-f1
+    logger.info("Step 6/8 – Training %s model", model_type)
+    best_params: Dict[str, Any] = {}
     if tune_hyperparams:
-        logger.info("Running hyperparameter search (GridSearchCV, %d folds)…", cv_folds)
-        base_model = builder({"random_state": random_state})
-        grid = HP_GRIDS.get(model_type, {})
+        logger.info("Running hyperparameter search (macro F1, %d folds)…", cv_folds)
+        steps: List[Tuple[str, Any]] = [("scaler", StandardScaler())]
+        if resampler != "none":
+            from imblearn.pipeline import Pipeline as ImbPipeline
+
+            steps.append(("resampler", _build_resampler(resampler, y_train, random_state)))
+            steps.append(("model", builder(model_params)))
+            search_pipeline = ImbPipeline(steps)
+        else:
+            steps.append(("model", builder(model_params)))
+            search_pipeline = SkPipeline(steps)
+
+        raw_grid = HP_GRIDS.get(model_type, {})
+        param_grid = {f"model__{k}": v for k, v in raw_grid.items()}
+
         gs = GridSearchCV(
-            base_model,
-            param_grid=grid,
+            search_pipeline,
+            param_grid=param_grid,
             cv=StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_state),
-            scoring="f1_weighted",
+            scoring=make_scorer(f1_score, average="macro", zero_division=0),
             n_jobs=-1,
             verbose=1,
         )
-        gs.fit(X_train, y_train)
-        model = gs.best_estimator_
-        logger.info("Best params: %s", gs.best_params_)
-    else:
-        model = builder({"random_state": random_state})
-        model.fit(X_train, y_train)
+        gs.fit(X_train_raw, y_train)
+        best_params = {
+            k.replace("model__", ""): v
+            for k, v in gs.best_params_.items()
+            if k.startswith("model__")
+        }
+        logger.info("Best model params: %s", best_params)
 
-    # 7. Evaluation
-    logger.info("Step 7/7 – Evaluating model")
+    # Build final model with resolved params.
+    final_params = {**model_params, **best_params}
+    model = builder(final_params)
+
+    # 7. Scale + resample train only + fit final model
+    logger.info("Step 7/8 – Scaling, calibration split, and final fit")
+    scaler_path = output_dir / "scaler.pkl"
+    X_train, X_test, scaler = scale_features(
+        X_train_raw, X_test_raw, selected, scaler_path=scaler_path,
+    )
+
+    try:
+        X_model_train, X_calib, y_model_train, y_calib = train_test_split(
+            X_train,
+            y_train,
+            test_size=calibration_size,
+            random_state=random_state,
+            stratify=y_train,
+        )
+    except ValueError:
+        logger.warning(
+            "Calibration split could not be stratified (rare classes too small); "
+            "falling back to unstratified split."
+        )
+        X_model_train, X_calib, y_model_train, y_calib = train_test_split(
+            X_train,
+            y_train,
+            test_size=calibration_size,
+            random_state=random_state,
+            stratify=None,
+        )
+
+    if resampler != "none":
+        resampler_obj = _build_resampler(resampler, y_model_train, random_state)
+        X_fit, y_fit = resampler_obj.fit_resample(X_model_train, y_model_train)
+        logger.info("Resampled train set: %s -> %s", X_model_train.shape, X_fit.shape)
+    else:
+        X_fit, y_fit = X_model_train, y_model_train
+
+    model.fit(X_fit, y_fit)
+
+    if not hasattr(model, "predict_proba"):
+        raise ValueError("Model must support predict_proba for IDS decision policy")
+
+    calib_prob = model.predict_proba(X_calib)
+    class_names = [str(c) for c in label_encoder.classes_]
+    decision_policy = tune_thresholds_from_validation(
+        y_true=y_calib,
+        probabilities=calib_prob,
+        class_names=class_names,
+        benign_labels=DEFAULT_BENIGN_LABELS,
+        unknown_label=unknown_label,
+        class_precision_targets={
+            cls: 0.92
+            for cls in class_names
+            if cls.lower() in {"bot", "xss"}
+        },
+        default_precision_target=0.82,
+        min_recall=0.20,
+    )
+
+    policy_path = output_dir / "decision_policy.json"
+    policy_path.write_text(json.dumps(decision_policy, indent=2), encoding="utf-8")
+    logger.info("Decision policy saved -> %s", policy_path)
+    policy_hash_path = output_dir / "decision_policy.json.sha256"
+    policy_hash_path.write_text(hashlib.sha256(policy_path.read_bytes()).hexdigest() + "\n", encoding="utf-8")
+
+    # 8. Evaluation
+    logger.info("Step 8/8 – Evaluating model")
     metrics = full_evaluation(
-        model, X_test, y_test, label_encoder=label_encoder, output_dir=output_dir,
+        model,
+        X_test,
+        y_test,
+        label_encoder=label_encoder,
+        decision_policy=decision_policy,
+        benign_labels=DEFAULT_BENIGN_LABELS,
+        unknown_label=unknown_label,
+        output_dir=output_dir,
     )
 
     # Save model
@@ -229,6 +520,18 @@ def train(
     model_path = output_dir / model_filename
     joblib.dump(model, model_path)
     logger.info("Model saved → %s", model_path)
+
+    # Save model checksum for runtime integrity verification.
+    model_hash = hashlib.sha256(model_path.read_bytes()).hexdigest()
+    model_hash_path = output_dir / f"{model_filename}.sha256"
+    model_hash_path.write_text(model_hash + "\n", encoding="utf-8")
+    logger.info("Model SHA256 saved → %s", model_hash_path)
+
+    scaler_hash_path = output_dir / "scaler.pkl.sha256"
+    scaler_hash_path.write_text(hashlib.sha256(scaler_path.read_bytes()).hexdigest() + "\n", encoding="utf-8")
+
+    le_hash_path = output_dir / "label_encoder.pkl.sha256"
+    le_hash_path.write_text(hashlib.sha256(le_path.read_bytes()).hexdigest() + "\n", encoding="utf-8")
 
     # Save feature list
     feature_list_path = output_dir / "feature_names.txt"
@@ -242,8 +545,38 @@ def train(
     metrics["model_path"] = str(model_path)
     metrics["scaler_path"] = str(scaler_path)
     metrics["label_encoder_path"] = str(le_path)
+    metrics["model_hash_path"] = str(model_hash_path)
+    metrics["scaler_hash_path"] = str(scaler_hash_path)
+    metrics["label_encoder_hash_path"] = str(le_hash_path)
+    metrics["decision_policy_hash_path"] = str(policy_hash_path)
     metrics["training_time_s"] = round(elapsed, 2)
     metrics["features_used"] = selected
+    metrics["resampler"] = resampler
+    metrics["rare_class_strategy"] = rare_class_strategy
+    metrics["min_class_count"] = min_class_count
+    metrics["class_weight_mode"] = class_weight_mode
+    metrics["label_policy"] = label_policy
+    metrics["decision_policy_path"] = str(policy_path)
+    metrics["calibration_size"] = calibration_size
+    metrics.update(cv_metrics)
+
+    # Save training metadata for auditability and post-mortem debugging.
+    (output_dir / "training_metadata.json").write_text(
+        json.dumps(
+            {
+                "selected_features": selected,
+                "best_params": best_params,
+                "label_policy": label_policy,
+                "resampler": resampler,
+                "class_weight_mode": class_weight_mode,
+                "cv_metrics": cv_metrics,
+                "decision_policy": decision_policy,
+                "calibration_size": calibration_size,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
     return metrics
 
@@ -272,6 +605,51 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=30, help="Top-k features to select")
     parser.add_argument("--cv-folds", type=int, default=5)
     parser.add_argument("--tune", action="store_true", help="Run hyper-parameter search")
+    parser.add_argument(
+        "--resampler",
+        type=str,
+        default="smote",
+        choices=["none", "smote", "adasyn", "smoteenn"],
+        help="Class-imbalance strategy for training split",
+    )
+    parser.add_argument(
+        "--rare-strategy",
+        type=str,
+        default="merge",
+        choices=["keep", "merge", "drop"],
+        help="How to handle classes with very low support",
+    )
+    parser.add_argument(
+        "--min-class-count",
+        type=int,
+        default=DEFAULT_MIN_CLASS_COUNT,
+        help="Classes with support below this count are rare",
+    )
+    parser.add_argument(
+        "--class-weight",
+        type=str,
+        default="auto",
+        choices=["auto", "none", "balanced", "balanced_subsample"],
+        help="RandomForest class_weight policy",
+    )
+    parser.add_argument(
+        "--merge-web-attacks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Merge CICIDS Web Attack variants into a single class",
+    )
+    parser.add_argument(
+        "--calibration-size",
+        type=float,
+        default=0.15,
+        help="Fraction of training split used for decision-threshold calibration",
+    )
+    parser.add_argument(
+        "--unknown-label",
+        type=str,
+        default="UNKNOWN",
+        help="Label returned when confidence is below threshold",
+    )
     parser.add_argument("--sample", type=float, default=None, help="Fraction to sample")
     parser.add_argument("--output", type=str, default=str(MODEL_DIR))
 
@@ -284,6 +662,13 @@ def main() -> None:
         top_k_features=args.top_k,
         cv_folds=args.cv_folds,
         tune_hyperparams=args.tune,
+        resampler=args.resampler,
+        rare_class_strategy=args.rare_strategy,
+        min_class_count=args.min_class_count,
+        merge_web_attacks=args.merge_web_attacks,
+        class_weight_mode=args.class_weight,
+        calibration_size=args.calibration_size,
+        unknown_label=args.unknown_label,
         sample_frac=args.sample,
         output_dir=args.output,
     )

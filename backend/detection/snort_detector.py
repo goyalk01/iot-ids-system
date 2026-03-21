@@ -34,6 +34,8 @@ from typing import Any, Dict, Generator, List, Optional
 
 logger = logging.getLogger("ids.detection.snort")
 
+_IFACE_PATTERN = re.compile(r"^[a-zA-Z0-9_.:-]+$")
+
 
 # ---------------------------------------------------------------------------
 # Snort alert data
@@ -213,6 +215,11 @@ class SnortManager:
     # ---- lifecycle --------------------------------------------------------
     def start(self) -> None:
         """Start Snort and begin tailing the alert file."""
+        if not _IFACE_PATTERN.fullmatch(self.interface):
+            logger.error("Invalid interface name for Snort: %s", self.interface)
+            self._running = False
+            return
+
         # Generate default rules if none exist
         if self.rules_dir:
             rules_file = self.rules_dir / "local.rules"

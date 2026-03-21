@@ -7,9 +7,10 @@ import { SeverityChart } from '@/components/SeverityChart';
 import { AttackTypeChart } from '@/components/AttackTypeChart';
 import { TrafficSummary } from '@/components/TrafficSummary';
 import { SystemInfo } from '@/components/SystemInfo';
-import type { Alert, AlertStats, TrafficData, SystemStatsData, ModelInfoData } from '@/types';
+import type { Alert, AlertStats, TrafficData, SystemStatsData, ModelInfoData, MonitoringMetrics } from '@/types';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+const API_TOKEN = process.env.NEXT_PUBLIC_API_TOKEN || '';
 
 export default function Dashboard() {
   const [alerts, setAlerts] = useState<Alert[]>([]);
@@ -17,17 +18,21 @@ export default function Dashboard() {
   const [traffic, setTraffic] = useState<TrafficData | null>(null);
   const [systemStats, setSystemStats] = useState<SystemStatsData | null>(null);
   const [modelInfo, setModelInfo] = useState<ModelInfoData | null>(null);
+  const [monitoring, setMonitoring] = useState<MonitoringMetrics | null>(null);
   const [connected, setConnected] = useState(false);
   const [lastUpdate, setLastUpdate] = useState<string>('');
 
+  const authHeaders = API_TOKEN ? { 'x-api-token': API_TOKEN } : undefined;
+
   const fetchData = useCallback(async () => {
     try {
-      const [alertsRes, statsRes, trafficRes, sysRes, modelRes] = await Promise.all([
-        fetch(`${API_BASE}/api/alerts?limit=50`).catch(() => null),
-        fetch(`${API_BASE}/api/alerts/stats`).catch(() => null),
-        fetch(`${API_BASE}/api/traffic/summary`).catch(() => null),
-        fetch(`${API_BASE}/api/system/stats`).catch(() => null),
-        fetch(`${API_BASE}/api/model/info`).catch(() => null),
+      const [alertsRes, statsRes, trafficRes, sysRes, modelRes, monitorRes] = await Promise.all([
+        fetch(`${API_BASE}/api/alerts?limit=50`, { headers: authHeaders }).catch(() => null),
+        fetch(`${API_BASE}/api/alerts/stats`, { headers: authHeaders }).catch(() => null),
+        fetch(`${API_BASE}/api/traffic/summary`, { headers: authHeaders }).catch(() => null),
+        fetch(`${API_BASE}/api/system/stats`, { headers: authHeaders }).catch(() => null),
+        fetch(`${API_BASE}/api/model/info`, { headers: authHeaders }).catch(() => null),
+        fetch(`${API_BASE}/api/monitoring/metrics`, { headers: authHeaders }).catch(() => null),
       ]);
 
       if (alertsRes?.ok) setAlerts(await alertsRes.json());
@@ -35,6 +40,7 @@ export default function Dashboard() {
       if (trafficRes?.ok) setTraffic(await trafficRes.json());
       if (sysRes?.ok) setSystemStats(await sysRes.json());
       if (modelRes?.ok) setModelInfo(await modelRes.json());
+      if (monitorRes?.ok) setMonitoring(await monitorRes.json());
 
       setConnected(true);
       setLastUpdate(new Date().toLocaleTimeString());
@@ -55,7 +61,8 @@ export default function Dashboard() {
     let ws: WebSocket | null = null;
     try {
       const wsUrl = API_BASE.replace('http', 'ws') + '/ws/alerts';
-      ws = new WebSocket(wsUrl);
+      const protocols = API_TOKEN ? [`token.${API_TOKEN}`] : undefined;
+      ws = protocols ? new WebSocket(wsUrl, protocols) : new WebSocket(wsUrl);
       ws.onmessage = (event) => {
         const alert: Alert = JSON.parse(event.data);
         setAlerts((prev) => [alert, ...prev].slice(0, 100));
@@ -119,7 +126,7 @@ export default function Dashboard() {
       {/* Traffic + System info row */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
         <TrafficSummary traffic={traffic} />
-        <SystemInfo systemStats={systemStats} modelInfo={modelInfo} />
+        <SystemInfo systemStats={systemStats} modelInfo={modelInfo} monitoring={monitoring} />
       </section>
 
       {/* Alert table */}

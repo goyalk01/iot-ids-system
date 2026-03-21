@@ -10,6 +10,9 @@ export interface Alert {
   severity: string;
   confidence_score: number;
   description: string;
+  alert_level?: string;
+  route?: string;
+  decision_state?: string;
 }
 
 export interface AlertStats {
@@ -36,6 +39,21 @@ export interface SystemStatsData {
 export interface ModelInfoData {
   model_loaded: boolean;
   model_type: string;
+  model_mode?: string;
   model_path: string;
   confidence_threshold: number;
+}
+
+export interface MonitoringMetrics {
+  events: number;
+  unknown_rate: number;
+  attack_rate: number;
+  confidence_mean: number;
+  confidence_p10: number;
+  confidence_p90: number;
+  confidence_kl?: number;
+  confidence_psi?: number;
+  fpr: number;
+  fnr: number;
+  drift_alerts: string[];
 }

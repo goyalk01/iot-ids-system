@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # Resolve project root so imports work when run as a script
@@ -54,8 +55,10 @@ from backend.traffic_capture.capture import (
 )
 from backend.feature_engineering.extractor import FeatureExtractor, FeatureScaler
 from backend.detection.ml_detector import MLDetector, DetectionResult
+from backend.detection.two_stage_detector import TwoStageMLDetector, TwoStagePaths
 from backend.detection.snort_detector import SnortManager, SimulatedSnort
 from backend.alerting.processor import AlertProcessor
+from backend.monitoring.drift_monitor import DriftMonitor
 from backend.notification.notifier import NotificationManager
 
 logger = get_logger("main")
@@ -78,11 +81,13 @@ class IDSEngine:
         # Sub-systems (initialised in .setup())
         self.capture = None
         self.feature_extractor: FeatureExtractor | None = None
-        self.ml_detector: MLDetector | None = None
+        self.ml_detector: Any = None
         self.snort: SnortManager | SimulatedSnort | None = None
         self.alert_processor: AlertProcessor | None = None
         self.notifier: NotificationManager | None = None
+        self.drift_monitor: DriftMonitor | None = None
         self._api_thread: threading.Thread | None = None
+        self._last_drift_check_ts: float = 0.0
 
     # ---- setup ------------------------------------------------------------
     def setup(self) -> None:
@@ -127,14 +132,55 @@ class IDSEngine:
             else self.config.ml.scaler_path
         )
         le_path = self.config.ml.label_encoder_path
+        if self.args.model:
+            decision_policy_path = model_path.with_name("decision_policy.json")
+            model_hash_path = model_path.with_suffix(model_path.suffix + ".sha256")
+        else:
+            decision_policy_path = self.config.ml.decision_policy_path
+            model_hash_path = self.config.ml.model_hash_path
 
-        self.ml_detector = MLDetector(
-            model_path=model_path,
-            scaler_path=scaler_path,
-            label_encoder_path=le_path,
-            confidence_threshold=self.config.ml.confidence_threshold,
-        )
+        if self.config.ml.enable_two_stage:
+            two_stage_paths = TwoStagePaths(
+                stage1_model=self.config.ml.stage1_model_path,
+                stage1_scaler=self.config.ml.stage1_scaler_path,
+                stage1_label_encoder=self.config.ml.stage1_label_encoder_path,
+                stage1_policy=self.config.ml.stage1_decision_policy_path,
+                stage1_hash=self.config.ml.stage1_model_hash_path,
+                stage2_model=model_path,
+                stage2_scaler=scaler_path,
+                stage2_label_encoder=le_path,
+                stage2_policy=decision_policy_path,
+                stage2_hash=model_hash_path,
+            )
+            self.ml_detector = TwoStageMLDetector(
+                paths=two_stage_paths,
+                confidence_threshold=self.config.ml.confidence_threshold,
+                enforce_model_integrity=self.config.ml.enforce_model_integrity,
+                strict_feature_schema=self.config.ml.strict_feature_schema,
+                stage1_attack_labels=set(self.config.ml.stage1_attack_labels),
+            )
+        else:
+            self.ml_detector = MLDetector(
+                model_path=model_path,
+                scaler_path=scaler_path,
+                label_encoder_path=le_path,
+                decision_policy_path=decision_policy_path,
+                model_hash_path=model_hash_path,
+                enforce_model_integrity=self.config.ml.enforce_model_integrity,
+                confidence_threshold=self.config.ml.confidence_threshold,
+                strict_feature_schema=self.config.ml.strict_feature_schema,
+            )
         self.ml_detector.load()
+
+        if not self.ml_detector.is_ready:
+            load_error = getattr(self.ml_detector, "_load_error", None)
+            if load_error:
+                logger.critical(
+                    "ML detector unavailable (%s); running with signature detector only.",
+                    load_error,
+                )
+            else:
+                logger.warning("ML detector is not ready; running with signature detector only.")
 
         # Snort / signature detection
         logger.info("[5/6] Setting up signature detection …")
@@ -154,6 +200,7 @@ class IDSEngine:
         logger.info("[6/6] Setting up alerting & notification …")
         self.alert_processor = AlertProcessor(dedup_ttl=30.0)
         self.notifier = NotificationManager(self.config.notification)
+        self.drift_monitor = DriftMonitor()
         self.alert_processor.on_alert(self.notifier.dispatch)
 
         # Optional API
@@ -176,6 +223,7 @@ class IDSEngine:
             dashboard_notifier=(
                 self.notifier.dashboard if self.notifier else None
             ),
+            drift_monitor=self.drift_monitor,
         )
 
         app = create_app()
@@ -240,6 +288,37 @@ class IDSEngine:
             # ML detection
             if self.ml_detector and self.ml_detector.is_ready:
                 result = self.ml_detector.predict(feat)
+                if result and self.drift_monitor:
+                    self.drift_monitor.record_prediction(
+                        label=result.label,
+                        confidence=result.confidence,
+                        is_unknown=result.is_uncertain,
+                        is_attack=result.is_attack,
+                    )
+
+                    now = time.time()
+                    if now - self._last_drift_check_ts >= 30.0:
+                        self._last_drift_check_ts = now
+                        metrics = self.drift_monitor.get_metrics()
+                        alerts = metrics.get("drift_alerts", [])
+                        if alerts and self.notifier:
+                            drift_alert = {
+                                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                                "source_ip": "0.0.0.0",
+                                "destination_ip": "0.0.0.0",
+                                "source_port": 0,
+                                "destination_port": 0,
+                                "attack_type": "MODEL_DRIFT",
+                                "detection_method": "monitoring",
+                                "severity": "medium",
+                                "confidence_score": 1.0,
+                                "description": "; ".join(alerts),
+                                "alert_level": "MEDIUM",
+                                "route": "soc_queue",
+                                "decision_state": "monitoring",
+                            }
+                            self.notifier.dispatch(drift_alert)
+
                 if result and result.is_attack:
                     self.alert_processor.process_ml_result(
                         result,

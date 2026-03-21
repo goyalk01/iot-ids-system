@@ -21,15 +21,20 @@ import asyncio
 import datetime
 import json
 import logging
-import platform
+import os
+import platform as platform_module
 import time
+import hashlib
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from backend.config.settings import load_config
+from backend.security.auth import AuthContext, verify_token
+from backend.security.rate_limit import RateLimiter, RateLimitMiddleware
 
 logger = logging.getLogger("ids.api")
 
@@ -40,7 +45,7 @@ class HealthResponse(BaseModel):
     status: str = "ok"
     uptime_s: float
     version: str = "1.0.0"
-    platform: str = platform.system()
+    platform: str = platform_module.system()
 
 class AlertOut(BaseModel):
     id: Optional[int] = None
@@ -54,6 +59,9 @@ class AlertOut(BaseModel):
     severity: str
     confidence_score: float = 0.0
     description: str = ""
+    alert_level: str = "MEDIUM"
+    route: str = "soc_queue"
+    decision_state: str = "confirmed"
 
 class AlertStats(BaseModel):
     total: int = 0
@@ -69,15 +77,24 @@ class TrafficSummary(BaseModel):
 class ModelInfo(BaseModel):
     model_loaded: bool = False
     model_type: str = ""
+    model_mode: str = "single-stage"
     model_path: str = ""
     confidence_threshold: float = 0.0
+
+
+class SystemLogOut(BaseModel):
+    id: int
+    timestamp: str = ""
+    level: str = Field(default="INFO", max_length=16)
+    module: str = Field(default="", max_length=64)
+    message: str = Field(default="", max_length=2048)
 
 class SystemStats(BaseModel):
     cpu_percent: float = 0.0
     memory_percent: float = 0.0
     uptime_s: float = 0.0
-    platform: str = platform.system()
-    python_version: str = platform.python_version()
+    platform: str = platform_module.system()
+    python_version: str = platform_module.python_version()
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +108,7 @@ _feature_extractor = None
 _ml_detector = None
 _capture = None
 _dashboard_notifier = None
+_drift_monitor = None
 
 
 def set_components(
@@ -99,14 +117,23 @@ def set_components(
     ml_detector=None,
     capture=None,
     dashboard_notifier=None,
+    drift_monitor=None,
 ):
     """Inject running IDS components into the API module."""
-    global _alert_processor, _feature_extractor, _ml_detector, _capture, _dashboard_notifier
+    global _alert_processor, _feature_extractor, _ml_detector, _capture, _dashboard_notifier, _drift_monitor
     _alert_processor = alert_processor
     _feature_extractor = feature_extractor
     _ml_detector = ml_detector
     _capture = capture
     _dashboard_notifier = dashboard_notifier
+    _drift_monitor = drift_monitor
+
+
+class FeedbackIn(BaseModel):
+    true_label: str
+    predicted_label: str
+    true_is_attack: bool
+    predicted_is_attack: bool
 
 
 def create_app() -> FastAPI:
@@ -127,6 +154,102 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    app.add_middleware(
+        RateLimitMiddleware,
+        limiter=RateLimiter(
+            requests_per_minute=config.api.rate_limit_per_minute,
+            block_seconds=config.api.rate_limit_block_seconds,
+            redis_url=config.api.rate_limit_redis_url,
+            redis_prefix=config.api.rate_limit_redis_prefix,
+        ),
+    )
+
+    limiter = RateLimiter(
+        requests_per_minute=config.api.rate_limit_per_minute,
+        block_seconds=config.api.rate_limit_block_seconds,
+        redis_url=config.api.rate_limit_redis_url,
+        redis_prefix=f"{config.api.rate_limit_redis_prefix}:ws",
+    )
+
+    active_ws_clients: Dict[str, int] = {}
+
+    @app.middleware("http")
+    async def limit_request_body(request, call_next):
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw is not None:
+            try:
+                content_length = int(content_length_raw)
+            except (TypeError, ValueError, OverflowError):
+                return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+            if content_length < 0 or content_length > config.api.max_request_body_bytes:
+                return JSONResponse(status_code=413, content={"detail": "Payload too large"})
+        return await call_next(request)
+
+    api_token = config.api.auth_token or os.getenv("IDS_API_TOKEN", "")
+    api_secret = config.api.auth_secret or os.getenv("IDS_API_SECRET", "")
+
+    def _extract_token(authorization: Optional[str], x_api_token: Optional[str]) -> str:
+        if authorization and authorization.lower().startswith("bearer "):
+            return authorization[7:].strip()
+        return x_api_token or ""
+
+    def require_auth(
+        authorization: Optional[str] = Header(default=None),
+        x_api_token: Optional[str] = Header(default=None),
+    ) -> AuthContext:
+        if not config.api.require_auth:
+            return AuthContext(subject="anonymous", role="admin", expires_at=2**31 - 1)
+
+        token = _extract_token(authorization, x_api_token)
+        if not token:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+        if not api_secret and not api_token:
+            raise HTTPException(status_code=500, detail="Auth is enabled but no token/secret configured")
+
+        context = verify_token(token=token, secret=api_secret, static_token=api_token)
+        if context is None:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        return context
+
+    def require_admin(ctx: AuthContext = Depends(require_auth)) -> AuthContext:
+        if ctx.role != "admin":
+            raise HTTPException(status_code=403, detail="Forbidden")
+        return ctx
+
+    def ws_token_ok(websocket: WebSocket) -> bool:
+        if not config.api.require_auth:
+            return True
+        supplied = websocket.headers.get("authorization")
+        x_api_key = websocket.headers.get("x-api-token")
+        if not supplied and not x_api_key:
+            ws_protocols = websocket.headers.get("sec-websocket-protocol", "")
+            for item in ws_protocols.split(","):
+                item = item.strip()
+                if item.startswith("token."):
+                    x_api_key = item[len("token.") :]
+                    break
+
+        token = _extract_token(supplied, x_api_key)
+        if not token:
+            return False
+        context = verify_token(token=token, secret=api_secret, static_token=api_token)
+        return context is not None
+
+    def ws_client_key(websocket: WebSocket) -> str:
+        auth = websocket.headers.get("authorization", "")
+        token = websocket.headers.get("x-api-token", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip() or token
+        if token:
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+            return f"token:{token_hash}"
+
+        host = websocket.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if not host:
+            host = websocket.client.host if websocket.client else "unknown"
+        return f"ip:{host}"
+
     # ------------------------------------------------------------------
     # Health
     # ------------------------------------------------------------------
@@ -138,14 +261,14 @@ def create_app() -> FastAPI:
     # Alerts
     # ------------------------------------------------------------------
     @app.get("/api/alerts", response_model=List[AlertOut])
-    async def get_alerts(limit: int = Query(50, ge=1, le=500)):
+    async def get_alerts(limit: int = Query(50, ge=1, le=500), _auth: None = Depends(require_auth)):
         if _alert_processor is None:
             return []
         rows = _alert_processor.get_recent_alerts(limit=limit)
         return [AlertOut(**r) for r in rows]
 
     @app.get("/api/alerts/stats", response_model=AlertStats)
-    async def alert_stats():
+    async def alert_stats(_auth: None = Depends(require_auth)):
         if _alert_processor is None:
             return AlertStats()
         rows = _alert_processor.get_recent_alerts(limit=1000)
@@ -163,7 +286,7 @@ def create_app() -> FastAPI:
     # Traffic
     # ------------------------------------------------------------------
     @app.get("/api/traffic/summary", response_model=TrafficSummary)
-    async def traffic_summary():
+    async def traffic_summary(_auth: None = Depends(require_auth)):
         if _feature_extractor is None:
             return TrafficSummary()
         fstats = _feature_extractor.stats
@@ -177,13 +300,19 @@ def create_app() -> FastAPI:
     # Model info
     # ------------------------------------------------------------------
     @app.get("/api/model/info", response_model=ModelInfo)
-    async def model_info():
+    async def model_info(_auth: None = Depends(require_auth)):
         if _ml_detector is None:
             return ModelInfo()
+        if hasattr(_ml_detector, "stage2"):
+            model_type = type(getattr(_ml_detector.stage2, "_model", None)).__name__ if _ml_detector.is_ready else ""
+            model_mode = "two-stage"
+        else:
+            model_type = type(getattr(_ml_detector, "_model", None)).__name__ if _ml_detector.is_ready else ""
+            model_mode = "single-stage"
         return ModelInfo(
             model_loaded=_ml_detector.is_ready,
-            model_type=type(getattr(_ml_detector, "_model", None)).__name__
-            if _ml_detector.is_ready else "",
+            model_type=model_type,
+            model_mode=model_mode,
             model_path=str(_ml_detector.model_path),
             confidence_threshold=_ml_detector.confidence_threshold,
         )
@@ -192,7 +321,7 @@ def create_app() -> FastAPI:
     # System stats
     # ------------------------------------------------------------------
     @app.get("/api/system/stats", response_model=SystemStats)
-    async def system_stats():
+    async def system_stats(_auth: None = Depends(require_auth)):
         cpu = mem = 0.0
         try:
             import psutil
@@ -209,8 +338,8 @@ def create_app() -> FastAPI:
     # ------------------------------------------------------------------
     # System logs
     # ------------------------------------------------------------------
-    @app.get("/api/system/logs")
-    async def system_logs(limit: int = Query(100, ge=1, le=1000)):
+    @app.get("/api/system/logs", response_model=List[SystemLogOut])
+    async def system_logs(limit: int = Query(100, ge=1, le=1000), _auth: None = Depends(require_admin)):
         from backend.database.models import SystemLog, session_scope
         try:
             with session_scope() as session:
@@ -224,9 +353,9 @@ def create_app() -> FastAPI:
                     {
                         "id": r.id,
                         "timestamp": r.timestamp.isoformat() if r.timestamp else "",
-                        "level": r.level,
-                        "module": r.module,
-                        "message": r.message,
+                        "level": str(r.level or "")[:16],
+                        "module": str(r.module or "")[:64],
+                        "message": str(r.message or "")[:2048],
                     }
                     for r in rows
                 ]
@@ -234,12 +363,47 @@ def create_app() -> FastAPI:
             logger.error("Failed to fetch system logs: %s", exc)
             return []
 
+    @app.get("/api/monitoring/metrics")
+    async def monitoring_metrics(_auth: None = Depends(require_auth)):
+        if _drift_monitor is None:
+            return {
+                "events": 0,
+                "drift_alerts": [],
+            }
+        return _drift_monitor.get_metrics()
+
+    @app.post("/api/monitoring/feedback")
+    async def monitoring_feedback(payload: FeedbackIn, _auth: None = Depends(require_admin)):
+        if _drift_monitor is None:
+            return {"status": "ignored", "reason": "monitor_disabled"}
+        _drift_monitor.record_feedback(
+            true_label=payload.true_label,
+            predicted_label=payload.predicted_label,
+            true_is_attack=payload.true_is_attack,
+            predicted_is_attack=payload.predicted_is_attack,
+        )
+        return {"status": "ok"}
+
     # ------------------------------------------------------------------
     # WebSocket – real-time alerts
     # ------------------------------------------------------------------
     @app.websocket("/ws/alerts")
     async def ws_alerts(websocket: WebSocket):
+        client_key = ws_client_key(websocket)
+        if active_ws_clients.get(client_key, 0) >= 3:
+            await websocket.close(code=1008, reason="Too many concurrent connections")
+            return
+
+        ok, _retry_after = limiter.check(websocket)
+        if not ok:
+            await websocket.close(code=1008, reason="Rate limit exceeded")
+            return
+
+        if config.api.require_auth and not ws_token_ok(websocket):
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
+        active_ws_clients[client_key] = active_ws_clients.get(client_key, 0) + 1
         logger.info("WebSocket client connected")
         try:
             while True:
@@ -260,5 +424,11 @@ def create_app() -> FastAPI:
             logger.info("WebSocket client disconnected")
         except Exception as exc:
             logger.debug("WebSocket closed: %s", exc)
+        finally:
+            current = active_ws_clients.get(client_key, 0)
+            if current <= 1:
+                active_ws_clients.pop(client_key, None)
+            else:
+                active_ws_clients[client_key] = current - 1
 
     return app

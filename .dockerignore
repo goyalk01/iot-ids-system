@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.mypy_cache
+.ruff_cache
+logs/*
+data/*
+!data/.gitkeep
+frontend/ids-dashboard/node_modules
+frontend/ids-dashboard/.next

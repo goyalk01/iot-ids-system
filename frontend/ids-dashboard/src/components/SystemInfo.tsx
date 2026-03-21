@@ -1,11 +1,12 @@
-import type { SystemStatsData, ModelInfoData } from '@/types';
+import type { MonitoringMetrics, SystemStatsData, ModelInfoData } from '@/types';
 
 interface SystemInfoProps {
   systemStats: SystemStatsData | null;
   modelInfo: ModelInfoData | null;
+  monitoring: MonitoringMetrics | null;
 }
 
-export function SystemInfo({ systemStats, modelInfo }: SystemInfoProps) {
+export function SystemInfo({ systemStats, modelInfo, monitoring }: SystemInfoProps) {
   return (
     <div className="bg-ids-surface border border-ids-border rounded-xl p-6">
       <h2 className="text-lg font-semibold mb-4">System Information</h2>
@@ -70,10 +71,30 @@ export function SystemInfo({ systemStats, modelInfo }: SystemInfoProps) {
             value={modelInfo?.model_type || '—'}
           />
           <InfoRow
+            label="Mode"
+            value={modelInfo?.model_mode || 'single-stage'}
+          />
+          <InfoRow
             label="Confidence Threshold"
             value={modelInfo?.confidence_threshold
               ? `${(modelInfo.confidence_threshold * 100).toFixed(0)}%`
               : '—'}
+          />
+        </div>
+
+        <div className="mt-4 pt-4 border-t border-ids-border">
+          <h3 className="text-sm font-semibold text-slate-300 mb-3">Monitoring</h3>
+          <InfoRow
+            label="Unknown Rate"
+            value={monitoring ? `${(monitoring.unknown_rate * 100).toFixed(1)}%` : '—'}
+          />
+          <InfoRow
+            label="FPR / FNR"
+            value={monitoring ? `${(monitoring.fpr * 100).toFixed(1)}% / ${(monitoring.fnr * 100).toFixed(1)}%` : '—'}
+          />
+          <InfoRow
+            label="Drift Alerts"
+            value={monitoring ? String(monitoring.drift_alerts.length) : '—'}
           />
         </div>
       </div>

@@ -399,9 +399,10 @@ class FeatureScaler:
     At inference time this class loads it and transforms incoming feature dicts.
     """
 
-    def __init__(self, scaler_path: Optional[str] = None) -> None:
+    def __init__(self, scaler_path: Optional[str] = None, strict_schema: bool = True) -> None:
         self._scaler = None
         self._feature_names: Optional[List[str]] = None
+        self._strict_schema = strict_schema
         if scaler_path:
             self.load(scaler_path)
 
@@ -421,6 +422,12 @@ class FeatureScaler:
             # No scaler – return raw values in a consistent order
             return np.array(list(feature_dict.values()), dtype=np.float64)
         if self._feature_names:
+            missing = [f for f in self._feature_names if f not in feature_dict]
+            extra = [f for f in feature_dict.keys() if f not in set(self._feature_names)]
+            if self._strict_schema and missing:
+                raise ValueError(f"Missing required features: {missing}")
+            if self._strict_schema and extra:
+                logger.debug("Extra features ignored by scaler schema: %s", extra)
             values = [feature_dict.get(f, 0.0) for f in self._feature_names]
         else:
             values = list(feature_dict.values())

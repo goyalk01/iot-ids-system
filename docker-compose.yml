@@ -1,0 +1,54 @@
+version: "3.9"
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      IDS_API_SECRET: ${IDS_API_SECRET:-change-me-secret}
+      IDS_REDIS_URL: redis://redis:6379/0
+      IDS_REDIS_PREFIX: ids:ratelimit
+      IDS_INTERFACE: ${IDS_INTERFACE:-eth0}
+    ports:
+      - "8000:8000"
+    depends_on:
+      - redis
+    volumes:
+      - ./ml_pipeline/models:/app/ml_pipeline/models
+      - ./logs:/app/logs
+      - ./data:/app/data
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+
+  ml-trainer:
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
+    profiles: ["ml"]
+    environment:
+      IDS_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - redis
+    volumes:
+      - ./ml_pipeline/models:/app/ml_pipeline/models
+      - ./data:/app/data
+
+  postgres:
+    image: postgres:15-alpine
+    profiles: ["db"]
+    environment:
+      POSTGRES_USER: ids
+      POSTGRES_PASSWORD: ids
+      POSTGRES_DB: ids_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - ids-postgres-data:/var/lib/postgresql/data
+
+volumes:
+  ids-postgres-data:

@@ -4,6 +4,8 @@
 __all__ = [
     "data_preprocessing",
     "feature_selection",
+    "decision_policy",
     "train_model",
+    "train_two_stage",
     "evaluate_model",
 ]

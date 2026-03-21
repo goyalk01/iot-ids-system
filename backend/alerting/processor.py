@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import ipaddress
 import json
 import logging
 import time
@@ -75,6 +76,33 @@ def classify_severity(
     if confidence >= 0.99 and base == "high":
         return "critical"
     return base
+
+
+def classify_alert_level_and_route(
+    *,
+    severity: str,
+    confidence: float,
+    is_uncertain: bool,
+    detection_method: str,
+) -> tuple[str, str]:
+    """
+    SOC-oriented alert control.
+
+    Returns (level, route):
+    - HIGH   -> immediate SOC queue
+    - MEDIUM -> analyst queue
+    - LOW    -> triage/monitoring
+    """
+    sev = severity.lower()
+    if is_uncertain:
+        return "LOW", "triage"
+    if detection_method == "snort" and sev in {"critical", "high"}:
+        return "HIGH", "soc_immediate"
+    if confidence >= 0.95 and sev in {"critical", "high"}:
+        return "HIGH", "soc_immediate"
+    if confidence >= 0.75 or sev in {"high", "medium"}:
+        return "MEDIUM", "soc_queue"
+    return "LOW", "triage"
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +190,15 @@ class AlertProcessor:
         raw = f"{src_ip}|{dst_ip}|{attack_type}|{method}"
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
+    @staticmethod
+    def _validate_endpoint(source_ip: str, destination_ip: str, source_port: int, destination_port: int) -> None:
+        ipaddress.ip_address(source_ip)
+        ipaddress.ip_address(destination_ip)
+        if not (0 <= source_port <= 65535):
+            raise ValueError(f"Invalid source_port: {source_port}")
+        if not (0 <= destination_port <= 65535):
+            raise ValueError(f"Invalid destination_port: {destination_port}")
+
     # ---- ML alerts --------------------------------------------------------
     def process_ml_result(
         self,
@@ -173,6 +210,12 @@ class AlertProcessor:
     ) -> Optional[Dict[str, Any]]:
         """Process an ML detection result into the alert pipeline."""
         self._stats["total_processed"] += 1
+
+        try:
+            self._validate_endpoint(source_ip, destination_ip, source_port, destination_port)
+        except Exception as exc:
+            logger.warning("Dropped ML alert with invalid endpoint fields: %s", exc)
+            return None
 
         if not result.is_attack and not self._store_benign:
             return None
@@ -199,7 +242,17 @@ class AlertProcessor:
                 f"ML model '{result.model_name}' detected {result.label} "
                 f"with {result.confidence:.2%} confidence"
             ),
+            "decision_state": "uncertain" if result.is_uncertain else "confirmed",
         }
+
+        level, route = classify_alert_level_and_route(
+            severity=severity,
+            confidence=result.confidence,
+            is_uncertain=result.is_uncertain,
+            detection_method="ml",
+        )
+        alert_dict["alert_level"] = level
+        alert_dict["route"] = route
 
         self._persist(alert_dict)
         self._notify(alert_dict)
@@ -237,7 +290,17 @@ class AlertProcessor:
                 f"Snort signature [{alert.signature_id}] "
                 f"{alert.classification} (priority {alert.priority})"
             ),
+            "decision_state": "confirmed",
         }
+
+        level, route = classify_alert_level_and_route(
+            severity=severity,
+            confidence=1.0,
+            is_uncertain=False,
+            detection_method="snort",
+        )
+        alert_dict["alert_level"] = level
+        alert_dict["route"] = route
 
         self._persist(alert_dict)
         self._notify(alert_dict)
@@ -280,22 +343,34 @@ class AlertProcessor:
                     .limit(limit)
                     .all()
                 )
-                return [
-                    {
-                        "id": r.id,
-                        "timestamp": r.timestamp.isoformat() if r.timestamp else "",
-                        "source_ip": r.source_ip,
-                        "destination_ip": r.destination_ip,
-                        "source_port": r.source_port,
-                        "destination_port": r.destination_port,
-                        "attack_type": r.attack_type,
-                        "detection_method": r.detection_method,
-                        "severity": r.severity,
-                        "confidence_score": r.confidence_score,
-                        "description": r.description,
-                    }
-                    for r in rows
-                ]
+                output: List[Dict[str, Any]] = []
+                for r in rows:
+                    raw: Dict[str, Any] = {}
+                    if r.raw_data:
+                        try:
+                            raw = json.loads(r.raw_data)
+                        except Exception:
+                            raw = {}
+
+                    output.append(
+                        {
+                            "id": r.id,
+                            "timestamp": r.timestamp.isoformat() if r.timestamp else "",
+                            "source_ip": r.source_ip,
+                            "destination_ip": r.destination_ip,
+                            "source_port": r.source_port,
+                            "destination_port": r.destination_port,
+                            "attack_type": r.attack_type,
+                            "detection_method": r.detection_method,
+                            "severity": r.severity,
+                            "confidence_score": r.confidence_score,
+                            "description": r.description,
+                            "alert_level": raw.get("alert_level", "MEDIUM"),
+                            "route": raw.get("route", "soc_queue"),
+                            "decision_state": raw.get("decision_state", "confirmed"),
+                        }
+                    )
+                return output
         except Exception as exc:
             logger.error("Failed to query alerts: %s", exc)
             return []

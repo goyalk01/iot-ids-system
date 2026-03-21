@@ -8,6 +8,7 @@ are defined here for easy management and deployment customization.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -43,6 +44,14 @@ class CaptureConfig:
     pcap_output_dir: Path = DATA_DIR / "pcaps"
 
     def __post_init__(self) -> None:
+        if self.capture_timeout < 0:
+            raise ValueError("capture_timeout must be >= 0")
+        if self.packet_count < 0:
+            raise ValueError("packet_count must be >= 0")
+        if self.snapshot_length <= 0:
+            raise ValueError("snapshot_length must be > 0")
+        if self.interface and not re.fullmatch(r"[a-zA-Z0-9_.:-]+", self.interface):
+            raise ValueError(f"Invalid interface name: {self.interface}")
         self.pcap_output_dir.mkdir(parents=True, exist_ok=True)
 
 
@@ -91,6 +100,17 @@ class MLConfig:
     model_path: Path = MODEL_DIR / "rf_model.pkl"
     scaler_path: Path = MODEL_DIR / "scaler.pkl"
     label_encoder_path: Path = MODEL_DIR / "label_encoder.pkl"
+    decision_policy_path: Path = MODEL_DIR / "decision_policy.json"
+    model_hash_path: Path = MODEL_DIR / "rf_model.sha256"
+    enforce_model_integrity: bool = True
+    strict_feature_schema: bool = True
+    enable_two_stage: bool = False
+    stage1_model_path: Path = MODEL_DIR / "stage1_model.pkl"
+    stage1_scaler_path: Path = MODEL_DIR / "stage1_scaler.pkl"
+    stage1_label_encoder_path: Path = MODEL_DIR / "stage1_label_encoder.pkl"
+    stage1_decision_policy_path: Path = MODEL_DIR / "stage1_decision_policy.json"
+    stage1_model_hash_path: Path = MODEL_DIR / "stage1_model.pkl.sha256"
+    stage1_attack_labels: List[str] = field(default_factory=lambda: ["ATTACK", "1", "attack", "True", "true"])
     confidence_threshold: float = 0.6
     test_size: float = 0.2
     random_state: int = 42
@@ -105,6 +125,20 @@ class MLConfig:
     knn_metric: str = "minkowski"
     # Cross-validation
     cv_folds: int = 5
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.confidence_threshold <= 1.0:
+            raise ValueError("confidence_threshold must be between 0 and 1")
+        if not 0.0 < self.test_size < 1.0:
+            raise ValueError("test_size must be between 0 and 1")
+        if self.cv_folds < 2:
+            raise ValueError("cv_folds must be >= 2")
+        if self.rf_n_estimators <= 0:
+            raise ValueError("rf_n_estimators must be > 0")
+        if self.rf_min_samples_split < 2:
+            raise ValueError("rf_min_samples_split must be >= 2")
+        if self.knn_n_neighbors < 1:
+            raise ValueError("knn_n_neighbors must be >= 1")
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +156,8 @@ class SnortConfig:
     enabled: bool = True
 
     def __post_init__(self) -> None:
+        if self.interface and not re.fullmatch(r"[a-zA-Z0-9_.:-]+", self.interface):
+            raise ValueError(f"Invalid interface name: {self.interface}")
         self.rules_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -160,6 +196,10 @@ class NotificationConfig:
     smtp_password: str = ""
     alert_recipients: List[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if self.smtp_port <= 0 or self.smtp_port > 65535:
+            raise ValueError("smtp_port must be in 1..65535")
+
 
 # ---------------------------------------------------------------------------
 # Database settings
@@ -179,6 +219,8 @@ class DatabaseConfig:
     def connection_url(self) -> str:
         if self.db_type == "sqlite":
             return f"sqlite:///{self.sqlite_path}"
+        if self.pg_port <= 0 or self.pg_port > 65535:
+            raise ValueError("pg_port must be in 1..65535")
         return (
             f"postgresql://{self.pg_user}:{self.pg_password}"
             f"@{self.pg_host}:{self.pg_port}/{self.pg_database}"
@@ -194,9 +236,27 @@ class APIConfig:
     host: str = "0.0.0.0"
     port: int = 8000
     debug: bool = False
+    auth_token: str = ""
+    auth_secret: str = ""
+    require_auth: bool = True
+    rate_limit_per_minute: int = 120
+    rate_limit_block_seconds: int = 60
+    rate_limit_redis_url: str = ""
+    rate_limit_redis_prefix: str = "ids:ratelimit"
+    max_request_body_bytes: int = 1_000_000
     cors_origins: List[str] = field(
         default_factory=lambda: ["http://localhost:3000"]
     )
+
+    def __post_init__(self) -> None:
+        if self.port <= 0 or self.port > 65535:
+            raise ValueError("API port must be in 1..65535")
+        if self.rate_limit_per_minute <= 0:
+            raise ValueError("rate_limit_per_minute must be > 0")
+        if self.rate_limit_block_seconds <= 0:
+            raise ValueError("rate_limit_block_seconds must be > 0")
+        if self.max_request_body_bytes <= 0:
+            raise ValueError("max_request_body_bytes must be > 0")
 
 
 # ---------------------------------------------------------------------------
@@ -237,5 +297,20 @@ def load_config() -> SystemConfig:
     if os.getenv("IDS_DEBUG"):
         cfg.api.debug = True
         cfg.log.log_level = "DEBUG"
+
+    # Optional API auth token for production API access control.
+    cfg.api.auth_token = os.getenv("IDS_API_TOKEN", cfg.api.auth_token)
+    cfg.api.auth_secret = os.getenv("IDS_API_SECRET", cfg.api.auth_secret)
+    cfg.api.rate_limit_redis_url = os.getenv("IDS_REDIS_URL", cfg.api.rate_limit_redis_url)
+    cfg.api.rate_limit_redis_prefix = os.getenv("IDS_REDIS_PREFIX", cfg.api.rate_limit_redis_prefix)
+    if os.getenv("IDS_DISABLE_AUTH"):
+        cfg.api.require_auth = False
+
+    # Prefer environment variable for SMTP password over static config.
+    smtp_pw = os.getenv("IDS_SMTP_PASSWORD")
+    if smtp_pw is not None:
+        cfg.notification.smtp_password = smtp_pw
+    if cfg.notification.enable_email and not cfg.notification.smtp_password:
+        cfg.notification.enable_email = False
 
     return cfg

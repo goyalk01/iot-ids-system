@@ -22,17 +22,20 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import numpy as np
 from sklearn.metrics import (
     accuracy_score,
+    balanced_accuracy_score,
     classification_report,
     confusion_matrix,
     f1_score,
     precision_score,
     recall_score,
 )
+
+from ml_pipeline.decision_policy import DEFAULT_BENIGN_LABELS, apply_decision_policy
 
 logger = logging.getLogger("ids.ml_pipeline.evaluate")
 
@@ -42,6 +45,9 @@ def full_evaluation(
     X_test: np.ndarray,
     y_test: np.ndarray,
     label_encoder=None,
+    decision_policy: Optional[Dict[str, Any]] = None,
+    benign_labels: Optional[Iterable[str]] = None,
+    unknown_label: str = "UNKNOWN",
     output_dir: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """
@@ -64,35 +70,75 @@ def full_evaluation(
         Keys: accuracy, precision, recall, f1, confusion_matrix,
         classification_report_text, per_class_metrics.
     """
-    y_pred = model.predict(X_test)
+    benign_set = set(DEFAULT_BENIGN_LABELS if benign_labels is None else benign_labels)
+
+    if label_encoder is not None:
+        y_true_labels = label_encoder.inverse_transform(y_test.astype(int)).astype(str)
+        class_names = [str(c) for c in label_encoder.classes_]
+    else:
+        y_true_labels = y_test.astype(str)
+        class_names = sorted(set(y_true_labels.tolist()))
+
+    used_decision_policy = bool(decision_policy and hasattr(model, "predict_proba"))
+    max_confidences: Optional[np.ndarray] = None
+
+    if used_decision_policy:
+        probabilities = model.predict_proba(X_test)
+        y_pred_labels, max_confidences, unknown_mask = apply_decision_policy(
+            probabilities,
+            class_names=class_names,
+            decision_policy=decision_policy,
+        )
+        unknown_label = str(decision_policy.get("unknown_label", unknown_label))
+    else:
+        y_pred = model.predict(X_test)
+        if label_encoder is not None:
+            y_pred_labels = label_encoder.inverse_transform(y_pred.astype(int)).astype(str)
+        else:
+            y_pred_labels = y_pred.astype(str)
+        unknown_mask = np.zeros(len(y_pred_labels), dtype=bool)
 
     # ---- scalar metrics ---------------------------------------------------
-    acc = accuracy_score(y_test, y_pred)
-    prec = precision_score(y_test, y_pred, average="weighted", zero_division=0)
-    rec = recall_score(y_test, y_pred, average="weighted", zero_division=0)
-    f1 = f1_score(y_test, y_pred, average="weighted", zero_division=0)
+    labels_for_metrics = class_names + ([unknown_label] if np.any(unknown_mask) else [])
+
+    acc = accuracy_score(y_true_labels, y_pred_labels)
+    bal_acc = balanced_accuracy_score(y_true_labels, y_pred_labels)
+    prec_weighted = precision_score(y_true_labels, y_pred_labels, average="weighted", zero_division=0)
+    rec_weighted = recall_score(y_true_labels, y_pred_labels, average="weighted", zero_division=0)
+    f1_weighted = f1_score(y_true_labels, y_pred_labels, average="weighted", zero_division=0)
+    prec_macro = precision_score(y_true_labels, y_pred_labels, average="macro", zero_division=0)
+    rec_macro = recall_score(y_true_labels, y_pred_labels, average="macro", zero_division=0)
+    f1_macro = f1_score(y_true_labels, y_pred_labels, average="macro", zero_division=0)
 
     logger.info("Accuracy  : %.4f", acc)
-    logger.info("Precision : %.4f", prec)
-    logger.info("Recall    : %.4f", rec)
-    logger.info("F1 Score  : %.4f", f1)
+    logger.info("Balanced Accuracy : %.4f", bal_acc)
+    logger.info("Precision (weighted/macro): %.4f / %.4f", prec_weighted, prec_macro)
+    logger.info("Recall    (weighted/macro): %.4f / %.4f", rec_weighted, rec_macro)
+    logger.info("F1 Score  (weighted/macro): %.4f / %.4f", f1_weighted, f1_macro)
 
     # ---- confusion matrix -------------------------------------------------
-    cm = confusion_matrix(y_test, y_pred)
+    cm = confusion_matrix(y_true_labels, y_pred_labels, labels=labels_for_metrics)
+    cm_row_sums = cm.sum(axis=1, keepdims=True)
+    cm_normalized = np.divide(
+        cm,
+        cm_row_sums,
+        out=np.zeros_like(cm, dtype=float),
+        where=cm_row_sums != 0,
+    )
 
     # ---- classification report --------------------------------------------
-    target_names = None
-    if label_encoder is not None:
-        target_names = [str(c) for c in label_encoder.classes_]
+    target_names = labels_for_metrics
 
     report_text = classification_report(
-        y_test, y_pred, target_names=target_names, zero_division=0,
+        y_true_labels, y_pred_labels, labels=labels_for_metrics,
+        target_names=target_names, zero_division=0,
     )
     logger.info("\n%s", report_text)
 
     # ---- per-class metrics ------------------------------------------------
     report_dict = classification_report(
-        y_test, y_pred, target_names=target_names,
+        y_true_labels, y_pred_labels, labels=labels_for_metrics,
+        target_names=target_names,
         output_dict=True, zero_division=0,
     )
     per_class = {
@@ -100,23 +146,74 @@ def full_evaluation(
         if isinstance(v, dict)
     }
 
+    # IDS-centric binary view: attack vs benign/unknown
+    true_attack = np.asarray([lbl not in benign_set for lbl in y_true_labels], dtype=bool)
+    pred_attack = np.asarray([
+        (lbl not in benign_set) and (lbl != unknown_label)
+        for lbl in y_pred_labels
+    ], dtype=bool)
+
+    tp = int(np.sum(pred_attack & true_attack))
+    fp = int(np.sum(pred_attack & (~true_attack)))
+    fn = int(np.sum((~pred_attack) & true_attack))
+    tn = int(np.sum((~pred_attack) & (~true_attack)))
+
+    fpr = float(fp / (fp + tn)) if (fp + tn) else 0.0
+    fnr = float(fn / (fn + tp)) if (fn + tp) else 0.0
+
+    per_class_error: Dict[str, Dict[str, float]] = {}
+    for idx, label in enumerate(labels_for_metrics):
+        tp_c = int(cm[idx, idx])
+        fn_c = int(np.sum(cm[idx, :]) - tp_c)
+        fp_c = int(np.sum(cm[:, idx]) - tp_c)
+        tn_c = int(np.sum(cm) - tp_c - fn_c - fp_c)
+        per_class_error[label] = {
+            "fpr": round(float(fp_c / (fp_c + tn_c)) if (fp_c + tn_c) else 0.0, 4),
+            "fnr": round(float(fn_c / (fn_c + tp_c)) if (fn_c + tp_c) else 0.0, 4),
+        }
+
     # ---- save artefacts ---------------------------------------------------
     metrics: Dict[str, Any] = {
         "accuracy": round(acc, 4),
-        "precision": round(prec, 4),
-        "recall": round(rec, 4),
-        "f1": round(f1, 4),
+        "balanced_accuracy": round(bal_acc, 4),
+        "precision_weighted": round(prec_weighted, 4),
+        "recall_weighted": round(rec_weighted, 4),
+        "f1_weighted": round(f1_weighted, 4),
+        "precision_macro": round(prec_macro, 4),
+        "recall_macro": round(rec_macro, 4),
+        "f1_macro": round(f1_macro, 4),
         "confusion_matrix": cm.tolist(),
+        "confusion_labels": labels_for_metrics,
+        "confusion_matrix_normalized": np.round(cm_normalized, 4).tolist(),
         "classification_report_text": report_text,
         "per_class_metrics": per_class,
+        "attack_level": {
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "tn": tn,
+            "fpr": round(fpr, 4),
+            "fnr": round(fnr, 4),
+        },
+        "per_class_error_rates": per_class_error,
+        "decision_policy_used": used_decision_policy,
+        "unknown_rate": round(float(np.mean(unknown_mask)), 4),
     }
+
+    if max_confidences is not None:
+        metrics["confidence_summary"] = {
+            "mean": round(float(np.mean(max_confidences)), 4),
+            "p10": round(float(np.quantile(max_confidences, 0.10)), 4),
+            "p50": round(float(np.quantile(max_confidences, 0.50)), 4),
+            "p90": round(float(np.quantile(max_confidences, 0.90)), 4),
+        }
 
     if output_dir:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         # Save report text
-        (output_dir / "classification_report.txt").write_text(report_text)
+        (output_dir / "classification_report.txt").write_text(report_text,encoding = "utf-8")
 
         # Save metrics JSON
         metrics_json = {k: v for k, v in metrics.items() if k != "classification_report_text"}
