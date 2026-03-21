@@ -477,8 +477,8 @@ def main() -> None:
 
     # Graceful shutdown on SIGINT / SIGTERM
     def _signal_handler(sig, frame):
-        engine.shutdown()
-        sys.exit(0)
+        logger.info("Interrupt received, initiating shutdown...")
+        engine._running = False
 
     signal.signal(signal.SIGINT, _signal_handler)
     if hasattr(signal, "SIGTERM"):

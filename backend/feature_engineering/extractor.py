@@ -170,6 +170,7 @@ class FlowRecord:
         """Return a flat dict of CICIDS2017-like features."""
         duration = max(self.last_time - self.start_time, 1e-9)
         all_lengths = self.fwd_lengths + self.bwd_lengths
+        all_iats = self.fwd_iats + self.bwd_iats
         total_packets = self.fwd_packets + self.bwd_packets
 
         fv: Dict[str, float] = {
@@ -191,7 +192,11 @@ class FlowRecord:
             # Rate
             "flow_bytes_per_s": sum(all_lengths) / duration,
             "flow_packets_per_s": total_packets / duration,
-            # IAT
+            # Flow-level IAT (combined fwd + bwd)
+            "flow_iat_mean": _mean(all_iats),
+            "flow_iat_std": _std(all_iats),
+            "flow_iat_max": max(all_iats, default=0),
+            # Per-direction IAT
             "fwd_iat_mean": _mean(self.fwd_iats),
             "fwd_iat_std": _std(self.fwd_iats),
             "fwd_iat_max": max(self.fwd_iats, default=0),
@@ -238,6 +243,8 @@ class FlowRecord:
             # Window
             "init_win_bytes_forward": float(self.init_win_fwd),
             "init_win_bytes_backward": float(self.init_win_bwd),
+            # Minimum segment size (forward direction)
+            "min_seg_size_forward": min(self.fwd_lengths, default=0),
             # Active / idle
             "active_mean": _mean(self.active_times),
             "active_std": _std(self.active_times),
