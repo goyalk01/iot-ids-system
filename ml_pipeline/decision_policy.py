@@ -47,23 +47,58 @@ def apply_decision_policy(
     global_threshold = float(decision_policy.get("global_threshold", 0.7))
     unknown_label = str(decision_policy.get("unknown_label", "UNKNOWN"))
 
-    max_idx = np.argmax(probabilities, axis=1)
-    confidences = probabilities[np.arange(probabilities.shape[0]), max_idx]
-
     out_labels: List[str] = []
+    out_confidences: List[float] = []
     unknown_mask: List[bool] = []
 
-    for idx, conf in zip(max_idx, confidences):
-        label = str(class_names[int(idx)])
-        threshold = float(class_thresholds.get(label, global_threshold))
-        if conf >= threshold:
-            out_labels.append(label)
+    risk_weights_raw = decision_policy.get("class_risk_weights", {})
+    risk_weights = {
+        str(k): max(0.1, float(v))
+        for k, v in dict(risk_weights_raw).items()
+    }
+
+    for row in probabilities:
+        row = np.asarray(row, dtype=float)
+
+        # Primary decision path: choose the class with the best positive
+        # margin over its risk-adjusted threshold.
+        candidates: List[Tuple[float, float, str]] = []
+        for idx, label in enumerate(class_names):
+            lbl = str(label)
+            prob = float(row[idx])
+            base_threshold = float(class_thresholds.get(lbl, global_threshold))
+            risk_weight = float(risk_weights.get(lbl, 1.0))
+            effective_threshold = min(0.999, max(0.0, base_threshold * risk_weight))
+            margin = prob - effective_threshold
+            if margin >= 0.0:
+                candidates.append((margin, prob, lbl))
+
+        if candidates:
+            # Tie-break by probability first, then by margin.
+            candidates.sort(key=lambda x: (x[1], x[0]), reverse=True)
+            _, conf, selected_label = candidates[0]
+            out_labels.append(selected_label)
+            out_confidences.append(conf)
+            unknown_mask.append(False)
+            continue
+
+        # Global fallback: only return top class if it is strong enough.
+        fallback_idx = int(np.argmax(row))
+        fallback_conf = float(row[fallback_idx])
+        if fallback_conf >= global_threshold:
+            out_labels.append(str(class_names[fallback_idx]))
+            out_confidences.append(fallback_conf)
             unknown_mask.append(False)
         else:
             out_labels.append(unknown_label)
+            out_confidences.append(fallback_conf)
             unknown_mask.append(True)
 
-    return np.asarray(out_labels, dtype=object), confidences.astype(float), np.asarray(unknown_mask, dtype=bool)
+    return (
+        np.asarray(out_labels, dtype=object),
+        np.asarray(out_confidences, dtype=float),
+        np.asarray(unknown_mask, dtype=bool),
+    )
 
 
 def tune_thresholds_from_validation(
@@ -160,11 +195,18 @@ def tune_thresholds_from_validation(
     ]
     global_threshold = float(np.median(attack_thresholds)) if attack_thresholds else 0.7
 
+    # Optional class-specific risk weights. >1.0 means stricter threshold.
+    class_risk_weights = {
+        cls: (1.0 if cls in benign else 1.15)
+        for cls in class_names
+    }
+
     return {
         "type": "probability_threshold_policy",
         "unknown_label": unknown_label,
         "global_threshold": round(global_threshold, 4),
         "class_thresholds": class_thresholds,
+        "class_risk_weights": class_risk_weights,
         "diagnostics": diagnostics,
         "benign_labels": sorted(benign),
     }

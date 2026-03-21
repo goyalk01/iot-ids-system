@@ -63,6 +63,12 @@ def _build_resampler(name: str, y_train: np.ndarray, random_state: int):
     min_count = int(np.min(counts))
     if min_count < 2:
         return None
+    if min_count < 6:
+        logger.warning(
+            "Stage1 minority class count (%d) too small for safe SMOTE/ADASYN; disabling resampling.",
+            min_count,
+        )
+        return None
     k_neighbors = max(1, min(5, min_count - 1))
 
     if name == "smote":
@@ -225,6 +231,10 @@ def train_two_stage(
     )
 
     logger.info("Training stage 2 (multi-class type classifier)")
+    shared_feature_file = output_dir / "stage1_feature_names.txt"
+    if not shared_feature_file.exists():
+        raise ValueError("Stage1 feature file missing; cannot enforce shared two-stage feature pipeline")
+
     stage2 = train_stage2(
         data_dir=data_dir,
         model_type="rf",
@@ -237,6 +247,11 @@ def train_two_stage(
         class_weight_mode="auto",
         calibration_size=0.15,
         merge_web_attacks=True,
+        forced_feature_names=[
+            line.strip()
+            for line in shared_feature_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ],
     )
 
     summary = {

@@ -166,10 +166,15 @@ def parse_snort_alert(line: str) -> Optional[SnortAlert]:
     if not m:
         return None
 
+    # Snort fast format may leave a trailing "[**]" marker in signature text.
+    signature_name = m.group(2).strip()
+    if signature_name.endswith("[**]"):
+        signature_name = signature_name[:-4].strip()
+
     return SnortAlert(
         timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         signature_id=m.group(1),
-        signature_name=m.group(2).strip(),
+        signature_name=signature_name,
         classification=m.group(3).strip(),
         priority=int(m.group(4)),
         protocol=m.group(5),

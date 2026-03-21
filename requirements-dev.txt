@@ -1,0 +1,14 @@
+-r requirements.txt
+
+# Test / QA
+pytest>=7.4,<9.0
+pytest-cov>=4.1,<6.0
+httpx>=0.25,<1.0
+matplotlib>=3.7,<4.0
+seaborn>=0.12,<1.0
+
+# Lint / format / type-check
+black>=23.0,<26.0
+isort>=5.13,<7.0
+flake8>=6.1,<8.0
+mypy>=1.7,<2.0

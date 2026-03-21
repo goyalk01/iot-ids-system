@@ -391,6 +391,16 @@ class FeatureExtractor:
 # ---------------------------------------------------------------------------
 # Feature scaling wrapper
 # ---------------------------------------------------------------------------
+# SECURITY: Allowed scaler types to prevent arbitrary code execution from pickle
+_ALLOWED_SCALER_TYPES = frozenset({
+    "StandardScaler",
+    "MinMaxScaler",
+    "RobustScaler",
+    "MaxAbsScaler",
+    "Normalizer",
+})
+
+
 class FeatureScaler:
     """
     Wraps a fitted scikit-learn scaler for live inference.
@@ -410,29 +420,64 @@ class FeatureScaler:
         import joblib
         artifact = joblib.load(path)
         if isinstance(artifact, dict):
-            self._scaler = artifact["scaler"]
+            scaler = artifact["scaler"]
             self._feature_names = artifact.get("feature_names")
         else:
-            self._scaler = artifact
-        logger.info("Scaler loaded from %s", path)
+            scaler = artifact
+
+        # SECURITY: Validate scaler type to prevent code execution from malicious pickle
+        scaler_type_name = type(scaler).__name__
+        if scaler_type_name not in _ALLOWED_SCALER_TYPES:
+            raise ValueError(
+                f"Loaded scaler type '{scaler_type_name}' is not allowed. "
+                f"Allowed types: {sorted(_ALLOWED_SCALER_TYPES)}"
+            )
+
+        self._scaler = scaler
+        logger.info("Scaler loaded from %s (type=%s)", path, scaler_type_name)
 
     def transform(self, feature_dict: Dict[str, float]) -> np.ndarray:
-        """Scale a single feature dict → 1-D numpy array."""
+        """Scale a single feature dict → 1-D numpy array.
+
+        Production-safe: handles NaN/Inf sanitization and strict schema validation.
+        """
         if self._scaler is None:
-            # No scaler – return raw values in a consistent order
-            return np.array(list(feature_dict.values()), dtype=np.float64)
+            arr = np.array(list(feature_dict.values()), dtype=np.float64)
+            return self._sanitize_array(arr)
+
         if self._feature_names:
             missing = [f for f in self._feature_names if f not in feature_dict]
             extra = [f for f in feature_dict.keys() if f not in set(self._feature_names)]
             if self._strict_schema and missing:
-                raise ValueError(f"Missing required features: {missing}")
+                raise ValueError(f"Missing required features for inference: {missing}")
             if self._strict_schema and extra:
                 logger.debug("Extra features ignored by scaler schema: %s", extra)
-            values = [feature_dict.get(f, 0.0) for f in self._feature_names]
+
+            values = []
+            for f in self._feature_names:
+                if f in feature_dict:
+                    val = float(feature_dict[f])
+                    values.append(val)
+                elif self._strict_schema:
+                    raise ValueError(f"Missing required feature during transform: {f}")
+                else:
+                    # Non-strict mode: Use 0.0 (maps to training mean after scaling)
+                    # Log warning for auditability
+                    logger.warning("Feature '%s' missing in input; using fallback value 0.0", f)
+                    values.append(0.0)
         else:
             values = list(feature_dict.values())
+
         arr = np.array(values, dtype=np.float64).reshape(1, -1)
+        arr = self._sanitize_array(arr)
         return self._scaler.transform(arr).flatten()
+
+    @staticmethod
+    def _sanitize_array(arr: np.ndarray) -> np.ndarray:
+        """Replace Inf with bounded values and NaN with 0 for safe inference."""
+        if not np.isfinite(arr).all():
+            logger.warning("Input contains NaN/Inf values; sanitizing for model safety")
+        return np.nan_to_num(arr, nan=0.0, posinf=1e10, neginf=-1e10)
 
     @property
     def is_loaded(self) -> bool:

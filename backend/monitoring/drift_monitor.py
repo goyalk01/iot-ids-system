@@ -23,13 +23,25 @@ class PredictionEvent:
 
 
 class DriftMonitor:
+    """
+    Runtime monitoring for IDS model drift detection.
+
+    Monitors:
+    - Unknown/uncertain prediction rate
+    - Confidence distribution shifts (KL divergence, PSI)
+    - Per-class precision/recall from operator feedback
+
+    Production thresholds are intentionally aggressive to catch
+    drift early rather than missing degradation.
+    """
+
     def __init__(
         self,
         window_size: int = 2000,
-        unknown_rate_alert: float = 0.35,
-        low_confidence_alert: float = 0.45,
-        kl_alert_threshold: float = 0.20,
-        psi_alert_threshold: float = 0.25,
+        unknown_rate_alert: float = 0.15,  # PRODUCTION: 15% unknown = alert
+        low_confidence_alert: float = 0.55,  # PRODUCTION: P10 confidence < 55%
+        kl_alert_threshold: float = 0.10,  # PRODUCTION: Lower for distribution shift
+        psi_alert_threshold: float = 0.15,  # PRODUCTION: PSI > 0.15 = significant drift
         baseline_size: int = 500,
     ) -> None:
         self.window_size = max(100, int(window_size))
@@ -50,6 +62,8 @@ class DriftMonitor:
         self._per_class_tp: Counter[str] = Counter()
         self._per_class_fp: Counter[str] = Counter()
         self._per_class_fn: Counter[str] = Counter()
+        self._baseline_resets: int = 0
+        self._last_baseline_reset_ts: float = 0.0
 
     def record_prediction(self, label: str, confidence: float, is_unknown: bool, is_attack: bool) -> None:
         self._events.append(
@@ -77,6 +91,24 @@ class DriftMonitor:
         else:
             self._per_class_fp[predicted_label] += 1
             self._per_class_fn[true_label] += 1
+
+    def reset_baseline(self) -> None:
+        """DRIFT MONITOR FIX: Reset baseline after model retraining.
+        
+        Call this method after deploying a new model to reset drift detection
+        and establish a new baseline distribution.
+        """
+        self._baseline_hist = None
+        self._events.clear()
+        self._tp = 0
+        self._fp = 0
+        self._fn = 0
+        self._tn = 0
+        self._per_class_tp.clear()
+        self._per_class_fp.clear()
+        self._per_class_fn.clear()
+        self._baseline_resets += 1
+        self._last_baseline_reset_ts = time.time()
 
     def _safe_div(self, n: float, d: float) -> float:
         return float(n / d) if d else 0.0
@@ -116,6 +148,8 @@ class DriftMonitor:
                 "per_class_precision": {},
                 "per_class_recall": {},
                 "drift_alerts": [],
+                "baseline_resets": self._baseline_resets,
+                "last_baseline_reset_ts": self._last_baseline_reset_ts,
             }
 
         confidences = sorted([e.confidence for e in events])
@@ -174,4 +208,6 @@ class DriftMonitor:
             "per_class_precision": per_class_precision,
             "per_class_recall": per_class_recall,
             "drift_alerts": drift_alerts,
+            "baseline_resets": self._baseline_resets,
+            "last_baseline_reset_ts": round(self._last_baseline_reset_ts, 3),
         }

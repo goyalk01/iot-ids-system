@@ -30,10 +30,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from backend.config.settings import load_config
-from backend.security.auth import AuthContext, verify_token
+from backend.security.auth import AuthContext, revoke_token, verify_token
 from backend.security.rate_limit import RateLimiter, RateLimitMiddleware
 
 logger = logging.getLogger("ids.api")
@@ -130,10 +130,25 @@ def set_components(
 
 
 class FeedbackIn(BaseModel):
-    true_label: str
-    predicted_label: str
+    true_label: str = Field(min_length=1, max_length=128)
+    predicted_label: str = Field(min_length=1, max_length=128)
     true_is_attack: bool
     predicted_is_attack: bool
+
+    @field_validator("true_label", "predicted_label")
+    @classmethod
+    def _validate_label(cls, value: str) -> str:
+        allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_- ")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("label cannot be empty")
+        if any(ch not in allowed for ch in cleaned):
+            raise ValueError("label contains unsafe characters")
+        return cleaned
+
+
+class RevokeTokenIn(BaseModel):
+    token: str = Field(min_length=20, max_length=4096)
 
 
 def create_app() -> FastAPI:
@@ -217,9 +232,10 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=403, detail="Forbidden")
         return ctx
 
-    def ws_token_ok(websocket: WebSocket) -> bool:
+    def ws_token_ok(websocket: WebSocket) -> Optional[AuthContext]:
+        """Validate WebSocket auth and return AuthContext with expiry info, or None on failure."""
         if not config.api.require_auth:
-            return True
+            return AuthContext(subject="anonymous", role="admin", expires_at=2**31 - 1)
         supplied = websocket.headers.get("authorization")
         x_api_key = websocket.headers.get("x-api-token")
         if not supplied and not x_api_key:
@@ -232,9 +248,8 @@ def create_app() -> FastAPI:
 
         token = _extract_token(supplied, x_api_key)
         if not token:
-            return False
-        context = verify_token(token=token, secret=api_secret, static_token=api_token)
-        return context is not None
+            return None
+        return verify_token(token=token, secret=api_secret, static_token=api_token)
 
     def ws_client_key(websocket: WebSocket) -> str:
         auth = websocket.headers.get("authorization", "")
@@ -384,6 +399,14 @@ def create_app() -> FastAPI:
         )
         return {"status": "ok"}
 
+    @app.post("/api/auth/revoke")
+    async def revoke_api_token(payload: RevokeTokenIn, _auth: None = Depends(require_admin)):
+        if not api_secret:
+            raise HTTPException(status_code=500, detail="Token revocation requires IDS_API_SECRET")
+        if not revoke_token(token=payload.token, secret=api_secret):
+            raise HTTPException(status_code=400, detail="Invalid or non-revocable token")
+        return {"status": "revoked"}
+
     # ------------------------------------------------------------------
     # WebSocket – real-time alerts
     # ------------------------------------------------------------------
@@ -399,14 +422,47 @@ def create_app() -> FastAPI:
             await websocket.close(code=1008, reason="Rate limit exceeded")
             return
 
-        if config.api.require_auth and not ws_token_ok(websocket):
+        auth_context = ws_token_ok(websocket)
+        if config.api.require_auth and auth_context is None:
             await websocket.close(code=1008)
             return
         await websocket.accept()
         active_ws_clients[client_key] = active_ws_clients.get(client_key, 0) + 1
         logger.info("WebSocket client connected")
+
+        # Track expiry for periodic re-validation
+        token_expires_at = auth_context.expires_at if auth_context else 2**31 - 1
+        last_expiry_check = time.time()
+        EXPIRY_CHECK_INTERVAL = 30.0  # Re-check token validity every 30 seconds
+        supplied = websocket.headers.get("authorization")
+        x_api_key = websocket.headers.get("x-api-token")
+        if not supplied and not x_api_key:
+            ws_protocols = websocket.headers.get("sec-websocket-protocol", "")
+            for item in ws_protocols.split(","):
+                item = item.strip()
+                if item.startswith("token."):
+                    x_api_key = item[len("token.") :]
+                    break
+        ws_token_value = _extract_token(supplied, x_api_key)
+
         try:
             while True:
+                # Periodically verify token hasn't expired (production security requirement)
+                now = time.time()
+                if now - last_expiry_check >= EXPIRY_CHECK_INTERVAL:
+                    last_expiry_check = now
+                    if now >= token_expires_at:
+                        logger.info("WebSocket token expired; closing connection")
+                        await websocket.close(code=1008, reason="Token expired")
+                        return
+                    if config.api.require_auth and ws_token_value:
+                        refreshed_ctx = verify_token(token=ws_token_value, secret=api_secret, static_token=api_token)
+                        if refreshed_ctx is None:
+                            logger.info("WebSocket token revoked/invalid; closing connection")
+                            await websocket.close(code=1008, reason="Token invalid")
+                            return
+                        token_expires_at = refreshed_ctx.expires_at
+
                 # Check for incoming messages to keep connection alive
                 try:
                     await asyncio.wait_for(

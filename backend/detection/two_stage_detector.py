@@ -68,6 +68,9 @@ class TwoStageMLDetector:
     def load(self) -> None:
         self.stage1.load()
         self.stage2.load()
+        if self.stage1.feature_names and self.stage2.feature_names:
+            if list(self.stage1.feature_names) != list(self.stage2.feature_names):
+                raise ValueError("Two-stage feature pipeline mismatch: stage1 and stage2 feature schemas differ")
 
     @property
     def is_ready(self) -> bool:
@@ -105,7 +108,7 @@ class TwoStageMLDetector:
 
         return DetectionResult(
             label=s2.label,
-            confidence=min(s1.confidence, s2.confidence),
+            confidence=s2.confidence,
             model_name="two_stage",
             feature_hash=s2.feature_hash,
             is_attack=s2.is_attack,

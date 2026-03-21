@@ -10,6 +10,7 @@ Capabilities:
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 import time
 from collections import defaultdict, deque
@@ -18,6 +19,9 @@ from typing import Deque, Dict, Optional, Tuple
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
+
+
+logger = logging.getLogger("ids.security.rate_limit")
 
 
 class RateLimiter:
@@ -45,6 +49,7 @@ class RateLimiter:
                 self._redis = client
             except Exception:
                 self._redis = None
+                logger.warning("Redis unavailable for rate limiting during startup; falling back to local mode")
 
     def _client_key(self, request: Request) -> str:
         token = request.headers.get("x-api-token", "")
@@ -52,7 +57,7 @@ class RateLimiter:
         if auth.lower().startswith("bearer "):
             token = auth[7:].strip() or token
         if token:
-            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
             return f"token:{token_hash}"
 
         host = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
@@ -92,8 +97,9 @@ class RateLimiter:
         if self._redis is not None:
             try:
                 return self._redis_check(key, now)
-            except Exception:
+            except Exception as exc:
                 # Fall back to local mode if Redis is temporarily unavailable.
+                logger.warning("Redis rate limit degraded to local mode: %s", exc)
                 self._redis = None
 
         with self._lock:

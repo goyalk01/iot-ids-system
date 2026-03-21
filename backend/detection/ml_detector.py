@@ -83,7 +83,7 @@ class MLDetector:
         label_encoder_path: Optional[str | Path] = None,
         decision_policy_path: Optional[str | Path] = None,
         model_hash_path: Optional[str | Path] = None,
-        enforce_model_integrity: bool = False,
+        enforce_model_integrity: bool = True,  # SECURITY: Default to True for production
         confidence_threshold: float = 0.6,
         feature_names: Optional[List[str]] = None,
         strict_feature_schema: bool = True,
@@ -110,6 +110,7 @@ class MLDetector:
         self._scaler = FeatureScaler(strict_schema=self.strict_feature_schema)
         self._loaded = False
         self._load_error: Optional[str] = None
+        self._feature_schema_hash: Optional[str] = None
 
     @staticmethod
     def _sha256(path: Path) -> str:
@@ -154,6 +155,17 @@ class MLDetector:
         if policy_path.exists():
             self._verify_with_sidecar(policy_path, required=False)
 
+    # Allowed scikit-learn model types for security validation
+    _ALLOWED_MODEL_TYPES = frozenset({
+        "RandomForestClassifier",
+        "KNeighborsClassifier",
+        "GradientBoostingClassifier",
+        "ExtraTreesClassifier",
+        "DecisionTreeClassifier",
+        "AdaBoostClassifier",
+        "BaggingClassifier",
+    })
+
     # ---- lifecycle --------------------------------------------------------
     def load(self) -> None:
         """Deserialise model, scaler, and (optionally) label encoder."""
@@ -171,8 +183,18 @@ class MLDetector:
             return
 
         try:
+            # SECURITY: Always verify integrity BEFORE loading untrusted pickle
             self._verify_model_integrity()
-            self._model = joblib.load(self.model_path)
+
+            # Load and validate model type for security
+            loaded_model = joblib.load(self.model_path)
+            model_type_name = type(loaded_model).__name__
+            if model_type_name not in self._ALLOWED_MODEL_TYPES:
+                raise ValueError(
+                    f"Loaded object type '{model_type_name}' is not an allowed model type. "
+                    f"Allowed: {sorted(self._ALLOWED_MODEL_TYPES)}"
+                )
+            self._model = loaded_model
             self._scaler.load(str(self.scaler_path))
         except Exception as exc:
             self._load_error = str(exc)
@@ -197,6 +219,9 @@ class MLDetector:
         else:
             logger.warning("Decision policy not found at %s; fallback threshold path will be used", policy_path)
 
+        # SCHEMA FIX: Load and validate feature schema if available
+        self._load_feature_schema()
+
         self._loaded = True
         model_type = type(self._model).__name__
         logger.info(
@@ -205,6 +230,68 @@ class MLDetector:
             model_type,
             self.confidence_threshold,
         )
+
+    def _load_feature_schema(self) -> None:
+        """Load feature schema from sidecar file for validation.
+        
+        SCHEMA FIX: Loads feature names to validate incoming data matches training features.
+        """
+        schema_path = self.model_path.with_name("model_features.json")
+        if not schema_path.exists():
+            logger.debug("Feature schema file not found at %s", schema_path)
+            return
+        
+        try:
+            schema_data = json.loads(schema_path.read_text(encoding="utf-8"))
+            if "feature_names" in schema_data:
+                self.feature_names = schema_data["feature_names"]
+                self._feature_schema_hash = schema_data.get("feature_schema_hash")
+                logger.info("Loaded schema with %d features from %s", len(self.feature_names), schema_path)
+                
+                if "feature_count" in schema_data and schema_data["feature_count"] != len(self.feature_names):
+                    logger.warning(
+                        "Feature schema mismatch: expected %d, got %d",
+                        schema_data["feature_count"], len(self.feature_names)
+                    )
+        except Exception as exc:
+            logger.warning("Failed to load feature schema from %s: %s", schema_path, exc)
+
+        if self._decision_policy is not None:
+            policy_hash = self._decision_policy.get("feature_schema_hash")
+            if policy_hash:
+                self._feature_schema_hash = str(policy_hash)
+            policy_features = self._decision_policy.get("feature_names")
+            if policy_features and self.feature_names and list(policy_features) != list(self.feature_names):
+                raise ValueError("Feature schema mismatch between decision policy and feature schema artifact")
+
+    def _validate_feature_schema(self, feature_dict: Dict[str, float]) -> None:
+        """Validate that incoming features match the expected schema.
+        
+        SCHEMA FIX: Detects feature mismatch early and logs warnings.
+        """
+        if not self.feature_names:
+            return
+        
+        incoming_keys = set(feature_dict.keys())
+        expected_keys = set(self.feature_names)
+        
+        missing_keys = expected_keys - incoming_keys
+        extra_keys = incoming_keys - expected_keys
+        
+        if missing_keys:
+            raise ValueError(f"Feature schema mismatch: missing features {sorted(missing_keys)}")
+        
+        if extra_keys:
+            logger.debug("Ignoring extra runtime features not used by model: %s", sorted(extra_keys))
+
+        if self._feature_schema_hash:
+            incoming_hash = hashlib.sha256(
+                json.dumps(self.feature_names, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if incoming_hash != self._feature_schema_hash:
+                raise ValueError(
+                    "Feature schema hash mismatch between runtime contract and model artifacts"
+                )
 
     @property
     def is_ready(self) -> bool:
@@ -221,6 +308,10 @@ class MLDetector:
         if not self._loaded:
             logger.debug("Detector not loaded – skipping prediction.")
             return None
+
+        # SCHEMA FIX: Validate incoming features
+        if self.feature_names and self.strict_feature_schema:
+            self._validate_feature_schema(feature_dict)
 
         try:
             scaled = self._scaler.transform(feature_dict).reshape(1, -1)

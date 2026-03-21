@@ -3,13 +3,20 @@
 # ---------------------------------------------------------------------------
 .env
 .env.*
+.envrc
+.python-version
 !.env.example
 !.env.template
+frontend/ids-dashboard/.env
+frontend/ids-dashboard/.env.*
 *.pem
 *.key
 *.p12
 *.pfx
 *.crt
+*.cer
+*.jks
+*.keystore
 id_rsa
 id_rsa.*
 id_ed25519
@@ -134,3 +141,5 @@ Desktop.ini
 *.swp
 *.swo
 .history/
+*.tmp
+*.bak

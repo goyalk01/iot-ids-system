@@ -146,6 +146,12 @@ iot-ids-system/
 
 ## Quick Start
 
+Prerequisites:
+- Python 3.10+
+- pip
+- tshark/tcpdump for live capture mode
+- Snort for signature mode outside simulation
+
 ### 1. Installation
 
 ```bash
@@ -160,6 +166,9 @@ venv\Scripts\activate     # Windows
 
 # Install dependencies
 pip install -r requirements.txt
+
+# Optional developer tooling (tests, lint, type checks)
+pip install -r requirements-dev.txt
 ```
 
 ### 2. Train the ML Model
@@ -210,6 +219,9 @@ set IDS_API_SECRET=change-me-secret
 python -m backend.security.token_cli --subject analyst1 --role admin --ttl 3600
 # Use returned token in Authorization header: Bearer <token>
 
+# Force startup failure if ML artifacts are missing or invalid
+python main.py --simulate --api --require-ml-detector
+
 # Distributed rate limiting (multi-instance)
 set IDS_REDIS_URL=redis://localhost:6379/0
 python main.py --simulate --api
@@ -241,9 +253,14 @@ docker compose --profile ml run --rm ml-trainer
 Key environment variables:
 - `IDS_API_SECRET`
 - `IDS_API_TOKEN`
+- `IDS_STRICT_CONFIG`
 - `IDS_REDIS_URL`
 - `IDS_REDIS_PREFIX`
 - `IDS_INTERFACE`
+- `IDS_POSTGRES_PASSWORD`
+- `IDS_CORS_ORIGINS`
+- `IDS_SSL_CERTFILE`
+- `IDS_SSL_KEYFILE`
 
 ---
 
@@ -280,6 +297,7 @@ Options:
 | GET | `/api/system/logs` | System log entries |
 | GET | `/api/monitoring/metrics` | Drift and decision quality metrics |
 | POST | `/api/monitoring/feedback` | Ground-truth feedback for FPR/FNR and per-class metrics |
+| POST | `/api/auth/revoke` | Revoke an issued bearer token |
 | WS | `/ws/alerts` | Real-time alert stream |
 
 Auth:
@@ -342,10 +360,10 @@ python -m ml_pipeline.train_two_stage --data-dir data/cicids2017 --output ml_pip
 At inference time, the system performs decision logic instead of forced class assignment:
 
 1. Compute class probabilities using `predict_proba`.
-2. Select the highest-probability class candidate.
-3. Compare confidence against class-specific threshold (or global fallback threshold).
-4. Route low-confidence predictions to `UNKNOWN`.
-5. Trigger attack alerts only for confirmed high-confidence attack decisions.
+2. Score classes against risk-adjusted, class-specific thresholds.
+3. Select only classes that pass threshold constraints; otherwise apply global fallback threshold.
+4. Route unresolved low-confidence outcomes to `UNKNOWN`.
+5. Trigger attack alerts only for confirmed decisions (not uncertain outputs).
 
 Why this is required:
 - CICIDS-like datasets are noisy, imbalanced, and partially inconsistent.
@@ -388,6 +406,11 @@ Primary metrics used for model quality and operational risk:
 - Confidence distribution diagnostics
 
 Accuracy alone is insufficient for this IDS due to class imbalance and label noise.
+
+Why accuracy is misleading here:
+- With imbalanced traffic, high accuracy can hide poor attack recall.
+- A model that over-predicts BENIGN may look good on accuracy but fail operationally.
+- Macro F1 and attack-level FNR/FPR directly represent IDS risk tradeoffs.
 
 ---
 
@@ -438,6 +461,48 @@ CI pipeline:
 - No IDS can guarantee perfect detection on noisy, evolving traffic.
 - Signature detection covers known patterns; ML improves unknown-pattern handling but still requires monitoring and periodic retraining.
 
+Operational limitations:
+- Thresholds are data-dependent and may require recalibration per deployment environment.
+- Rare attack classes may remain unstable without sufficient labeled samples.
+- Drift alerts are heuristics and should trigger investigation, not automatic blocking by default.
+
+---
+
+## Repository Hygiene
+
+This repository is configured for GitHub-ready collaboration:
+
+- Runtime dependencies live in `requirements.txt`.
+- Development-only tooling lives in `requirements-dev.txt`.
+- Generated artifacts, local secrets, model files, logs, and virtual environments are excluded via `.gitignore`.
+- Model artifacts are accompanied by checksums for integrity verification in production workflows.
+
+---
+
+## Final Validation Checklist
+
+Run this before opening a release PR:
+
+```bash
+# 1) Install runtime + dev dependencies
+pip install -r requirements.txt
+pip install -r requirements-dev.txt
+
+# 2) Static validation
+python -m py_compile main.py
+python -m py_compile ml_pipeline/train_model.py
+python -m py_compile backend/api/routes.py
+
+# 3) Tests
+pytest tests -q
+
+# 4) Optional container smoke check
+docker compose config
+
+# 5) API health check
+curl http://localhost:8000/api/health
+```
+
 ---
 
 ## Future Improvements
@@ -466,7 +531,7 @@ sudo python main.py --interface eth0 --api
 
 | Component     | Technology                                |
 |---------------|-------------------------------------------|
-| Backend       | Python 3.11+                              |
+| Backend       | Python 3.10+                              |
 | ML            | scikit-learn, NumPy, Pandas               |
 | Capture       | PyShark, tcpdump                          |
 | Signatures    | Snort 2.9+/3.x                            |

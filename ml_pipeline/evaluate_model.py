@@ -110,11 +110,34 @@ def full_evaluation(
     rec_macro = recall_score(y_true_labels, y_pred_labels, average="macro", zero_division=0)
     f1_macro = f1_score(y_true_labels, y_pred_labels, average="macro", zero_division=0)
 
-    logger.info("Accuracy  : %.4f", acc)
-    logger.info("Balanced Accuracy : %.4f", bal_acc)
-    logger.info("Precision (weighted/macro): %.4f / %.4f", prec_weighted, prec_macro)
-    logger.info("Recall    (weighted/macro): %.4f / %.4f", rec_weighted, rec_macro)
-    logger.info("F1 Score  (weighted/macro): %.4f / %.4f", f1_weighted, f1_macro)
+    # ---- IDS Metric Warnings (Critical for Imbalanced Data) ----------------
+    weighted_macro_gap = f1_weighted - f1_macro
+    accuracy_macro_gap = acc - f1_macro
+
+    logger.info("=" * 60)
+    logger.info("EVALUATION METRICS (IDS-AWARE)")
+    logger.info("=" * 60)
+    logger.info("Accuracy           : %.4f  ⚠️ DO NOT USE FOR IDS DECISIONS", acc)
+    logger.info("Balanced Accuracy  : %.4f  ← Better for imbalanced data", bal_acc)
+    logger.info("-" * 60)
+    logger.info("F1 Score  (MACRO)  : %.4f  ← PRIMARY METRIC FOR IDS", f1_macro)
+    logger.info("F1 Score  (weighted): %.4f", f1_weighted)
+    logger.info("Precision (macro/weighted): %.4f / %.4f", prec_macro, prec_weighted)
+    logger.info("Recall    (macro/weighted): %.4f / %.4f", rec_macro, rec_weighted)
+    logger.info("-" * 60)
+
+    if weighted_macro_gap > 0.15:
+        logger.warning(
+            "⚠️ MINORITY CLASS FAILURE DETECTED: weighted F1 (%.4f) >> macro F1 (%.4f). "
+            "Gap of %.4f indicates rare attack classes are poorly detected!",
+            f1_weighted, f1_macro, weighted_macro_gap
+        )
+    if accuracy_macro_gap > 0.20:
+        logger.warning(
+            "⚠️ ACCURACY IS MISLEADING: Accuracy (%.4f) >> Macro F1 (%.4f). "
+            "Gap of %.4f suggests model is biased toward dominant class!",
+            acc, f1_macro, accuracy_macro_gap
+        )
 
     # ---- confusion matrix -------------------------------------------------
     cm = confusion_matrix(y_true_labels, y_pred_labels, labels=labels_for_metrics)
@@ -172,16 +195,80 @@ def full_evaluation(
             "fnr": round(float(fn_c / (fn_c + tp_c)) if (fn_c + tp_c) else 0.0, 4),
         }
 
+    # ---- IDS-specific warnings for rare & poorly detected classes ----------
+    logger.info("-" * 60)
+    logger.info("IDS CLASS-LEVEL ANALYSIS:")
+    for label, metrics_dict in per_class.items():
+        if not isinstance(metrics_dict, dict) or "support" not in metrics_dict:
+            continue
+        support = int(metrics_dict.get("support", 0))
+        recall = float(metrics_dict.get("recall", 0))
+        precision = float(metrics_dict.get("precision", 0))
+        class_fnr = per_class_error.get(label, {}).get("fnr", 0.0)
+        class_fpr = per_class_error.get(label, {}).get("fpr", 0.0)
+
+        # Skip benign classes for attack warnings
+        if label in benign_set:
+            continue
+
+        # Rare class warning
+        if support < 50:
+            logger.warning(
+                "⚠️ RARE CLASS '%s': Only %d samples in test set. "
+                "Metrics are unreliable!", label, support
+            )
+        # High miss rate warning
+        if class_fnr > 0.30 and support > 10:
+            logger.warning(
+                "⚠️ HIGH MISS RATE for '%s': FNR=%.2f%% (recall=%.4f). "
+                "This attack type may be frequently MISSED!",
+                label, class_fnr * 100, recall
+            )
+        # High false alarm warning
+        if class_fpr > 0.05 and support > 10:
+            logger.warning(
+                "⚠️ HIGH FALSE ALARM for '%s': FPR=%.2f%%. "
+                "This may generate excessive false alerts!",
+                label, class_fpr * 100
+            )
+    logger.info("-" * 60)
+
     # ---- save artefacts ---------------------------------------------------
+    # Identify problematic classes for IDS
+    rare_classes = [
+        label for label, m in per_class.items()
+        if isinstance(m, dict) and m.get("support", 0) < 50 and label not in benign_set
+    ]
+    high_fnr_classes = [
+        label for label, err in per_class_error.items()
+        if err.get("fnr", 0) > 0.30 and label not in benign_set
+    ]
+    high_fpr_classes = [
+        label for label, err in per_class_error.items()
+        if err.get("fpr", 0) > 0.05 and label not in benign_set
+    ]
+
     metrics: Dict[str, Any] = {
-        "accuracy": round(acc, 4),
+        # Primary IDS metrics (TRUST THESE)
+        "f1_macro": round(f1_macro, 4),
         "balanced_accuracy": round(bal_acc, 4),
-        "precision_weighted": round(prec_weighted, 4),
-        "recall_weighted": round(rec_weighted, 4),
-        "f1_weighted": round(f1_weighted, 4),
         "precision_macro": round(prec_macro, 4),
         "recall_macro": round(rec_macro, 4),
-        "f1_macro": round(f1_macro, 4),
+        # Secondary metrics (USE WITH CAUTION)
+        "accuracy": round(acc, 4),
+        "f1_weighted": round(f1_weighted, 4),
+        "precision_weighted": round(prec_weighted, 4),
+        "recall_weighted": round(rec_weighted, 4),
+        # IDS-specific validity checks
+        "ids_warnings": {
+            "accuracy_misleading": accuracy_macro_gap > 0.20,
+            "minority_class_failure": weighted_macro_gap > 0.15,
+            "weighted_macro_gap": round(weighted_macro_gap, 4),
+            "accuracy_macro_gap": round(accuracy_macro_gap, 4),
+            "rare_classes": rare_classes,
+            "high_fnr_classes": high_fnr_classes,
+            "high_fpr_classes": high_fpr_classes,
+        },
         "confusion_matrix": cm.tolist(),
         "confusion_labels": labels_for_metrics,
         "confusion_matrix_normalized": np.round(cm_normalized, 4).tolist(),

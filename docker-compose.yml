@@ -6,24 +6,49 @@ services:
       context: .
       dockerfile: Dockerfile
     environment:
-      IDS_API_SECRET: ${IDS_API_SECRET:-change-me-secret}
+      # SECURITY: IDS_API_SECRET MUST be set in production - no default fallback
+      IDS_API_SECRET: ${IDS_API_SECRET:?IDS_API_SECRET must be set for production deployment}
       IDS_REDIS_URL: redis://redis:6379/0
       IDS_REDIS_PREFIX: ids:ratelimit
       IDS_INTERFACE: ${IDS_INTERFACE:-eth0}
+      IDS_STRICT_CONFIG: "1"
+      # Database credentials (SECURITY FIX: Load from environment, never hardcode)
+      IDS_POSTGRES_USER: ${IDS_POSTGRES_USER:-ids}
+      IDS_POSTGRES_PASSWORD: ${IDS_POSTGRES_PASSWORD:?IDS_POSTGRES_PASSWORD must be set}
+      IDS_POSTGRES_HOST: postgres
+      IDS_POSTGRES_PORT: 5432
+      # HTTPS/TLS configuration (SECURITY FIX)
+      IDS_SSL_CERTFILE: ${IDS_SSL_CERTFILE:-}
+      IDS_SSL_KEYFILE: ${IDS_SSL_KEYFILE:-}
+      IDS_REQUIRE_CLIENT_CERT: ${IDS_REQUIRE_CLIENT_CERT:-false}
+      # CORS origins (SECURITY FIX)
+      IDS_CORS_ORIGINS: ${IDS_CORS_ORIGINS:-http://localhost:3000}
     ports:
       - "8000:8000"
     depends_on:
       - redis
+      - postgres
     volumes:
-      - ./ml_pipeline/models:/app/ml_pipeline/models
+      - ./ml_pipeline/models:/app/ml_pipeline/models:ro
       - ./logs:/app/logs
       - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
 
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
 
   ml-trainer:
     build:
@@ -32,8 +57,14 @@ services:
     profiles: ["ml"]
     environment:
       IDS_REDIS_URL: redis://redis:6379/0
+      # Database credentials (SECURITY FIX)
+      IDS_POSTGRES_USER: ${IDS_POSTGRES_USER:-ids}
+      IDS_POSTGRES_PASSWORD: ${IDS_POSTGRES_PASSWORD:?IDS_POSTGRES_PASSWORD must be set}
+      IDS_POSTGRES_HOST: postgres
+      IDS_POSTGRES_PORT: 5432
     depends_on:
       - redis
+      - postgres
     volumes:
       - ./ml_pipeline/models:/app/ml_pipeline/models
       - ./data:/app/data
@@ -42,13 +73,19 @@ services:
     image: postgres:15-alpine
     profiles: ["db"]
     environment:
-      POSTGRES_USER: ids
-      POSTGRES_PASSWORD: ids
-      POSTGRES_DB: ids_db
+      # SECURITY FIX: Load credentials from environment variables
+      POSTGRES_USER: ${IDS_POSTGRES_USER:-ids}
+      POSTGRES_PASSWORD: ${IDS_POSTGRES_PASSWORD:?IDS_POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${IDS_POSTGRES_DB:-ids_db}
     ports:
       - "5432:5432"
     volumes:
       - ids-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   ids-postgres-data:

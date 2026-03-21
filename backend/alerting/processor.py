@@ -22,16 +22,37 @@ import hashlib
 import ipaddress
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
-from backend.database.models import Alert as AlertModel, get_session, init_db, session_scope
+from backend.database.models import Alert as AlertModel, init_db, session_scope
 from backend.detection.ml_detector import DetectionResult
 from backend.detection.snort_detector import SnortAlert
 
 logger = logging.getLogger("ids.alerting")
+
+# ---------------------------------------------------------------------------
+# Input sanitization
+# ---------------------------------------------------------------------------
+_SAFE_LABEL_PATTERN = re.compile(r"^[a-zA-Z0-9_\-\s]+$")
+_MAX_LABEL_LENGTH = 128
+
+
+def _sanitize_label(label: str) -> str:
+    """
+    Sanitize ML model output labels to prevent injection attacks.
+
+    Labels from ML models could be poisoned if training data was compromised.
+    This ensures only safe characters are used in alert descriptions and DB storage.
+    """
+    label = str(label).strip()[:_MAX_LABEL_LENGTH]
+    if not _SAFE_LABEL_PATTERN.match(label):
+        # Replace unsafe characters with underscores
+        label = re.sub(r"[^a-zA-Z0-9_\-\s]", "_", label)
+    return label
 
 
 # ---------------------------------------------------------------------------
@@ -221,9 +242,14 @@ class AlertProcessor:
             return None
 
         self._stats["attacks_detected"] += 1
-        severity = classify_severity(result.label, result.confidence)
 
-        key = self._dedup_key(source_ip, destination_ip, result.label, "ml")
+        # SECURITY: Sanitize label from ML model to prevent injection attacks
+        safe_label = _sanitize_label(result.label)
+        safe_model_name = _sanitize_label(result.model_name)
+
+        severity = classify_severity(safe_label, result.confidence)
+
+        key = self._dedup_key(source_ip, destination_ip, safe_label, "ml")
         if self._dedup.is_duplicate(key):
             self._stats["duplicates_skipped"] += 1
             return None
@@ -234,12 +260,12 @@ class AlertProcessor:
             "destination_ip": destination_ip,
             "source_port": source_port,
             "destination_port": destination_port,
-            "attack_type": result.label,
+            "attack_type": safe_label,
             "detection_method": "ml",
             "severity": severity,
             "confidence_score": result.confidence,
             "description": (
-                f"ML model '{result.model_name}' detected {result.label} "
+                f"ML model '{safe_model_name}' detected {safe_label} "
                 f"with {result.confidence:.2%} confidence"
             ),
             "decision_state": "uncertain" if result.is_uncertain else "confirmed",
@@ -260,17 +286,33 @@ class AlertProcessor:
 
     # ---- Snort alerts -----------------------------------------------------
     def process_snort_alert(self, alert: SnortAlert) -> Optional[Dict[str, Any]]:
-        """Process a Snort alert into the pipeline."""
+        """Process a Snort alert into the pipeline with full input validation."""
         self._stats["total_processed"] += 1
+
+        # Validate Snort alert endpoint data (defense against malformed Snort output)
+        try:
+            self._validate_endpoint(
+                alert.source_ip,
+                alert.destination_ip,
+                alert.source_port,
+                alert.destination_port,
+            )
+        except Exception as exc:
+            logger.warning("Dropped Snort alert with invalid endpoint fields: %s", exc)
+            return None
+
         self._stats["attacks_detected"] += 1
 
-        severity = classify_severity(
-            alert.signature_name, priority=alert.priority
-        )
+        # Sanitize string fields to prevent injection
+        safe_sig_name = str(alert.signature_name)[:128]
+        safe_sig_id = str(alert.signature_id)[:32]
+        safe_classification = str(alert.classification)[:128]
+
+        severity = classify_severity(safe_sig_name, priority=alert.priority)
 
         key = self._dedup_key(
             alert.source_ip, alert.destination_ip,
-            alert.signature_name, "snort",
+            safe_sig_name, "snort",
         )
         if self._dedup.is_duplicate(key):
             self._stats["duplicates_skipped"] += 1
@@ -282,13 +324,13 @@ class AlertProcessor:
             "destination_ip": alert.destination_ip,
             "source_port": alert.source_port,
             "destination_port": alert.destination_port,
-            "attack_type": alert.signature_name,
+            "attack_type": safe_sig_name,
             "detection_method": "snort",
             "severity": severity,
             "confidence_score": 1.0,
             "description": (
-                f"Snort signature [{alert.signature_id}] "
-                f"{alert.classification} (priority {alert.priority})"
+                f"Snort signature [{safe_sig_id}] "
+                f"{safe_classification} (priority {alert.priority})"
             ),
             "decision_state": "confirmed",
         }

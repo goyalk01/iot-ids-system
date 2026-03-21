@@ -548,7 +548,9 @@ class TestNotification:
         })
         captured = capsys.readouterr()
         assert "Test" in captured.out
-        assert len(mgr.dashboard.get_pending()) == 0  # drained by buffer assertion above
+        first_pending = mgr.dashboard.get_pending()
+        assert len(first_pending) == 1
+        assert first_pending[0]["attack_type"] == "Test"
         # Re-dispatch and check dashboard
         mgr.dispatch({"severity": "low", "attack_type": "Test2", "detection_method": "ml",
                        "source_ip": "1.1.1.1", "source_port": 0, "destination_ip": "2.2.2.2",

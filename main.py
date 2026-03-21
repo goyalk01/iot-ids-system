@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import random
 import signal
 import sys
 import threading
@@ -53,7 +55,7 @@ from backend.traffic_capture.capture import (
     PySharkCapture,
     SimulatedCapture,
 )
-from backend.feature_engineering.extractor import FeatureExtractor, FeatureScaler
+from backend.feature_engineering.extractor import FeatureExtractor
 from backend.detection.ml_detector import MLDetector, DetectionResult
 from backend.detection.two_stage_detector import TwoStageMLDetector, TwoStagePaths
 from backend.detection.snort_detector import SnortManager, SimulatedSnort
@@ -181,6 +183,8 @@ class IDSEngine:
                 )
             else:
                 logger.warning("ML detector is not ready; running with signature detector only.")
+            if getattr(self.args, "require_ml_detector", False):
+                raise RuntimeError("ML detector is required but failed to load")
 
         # Snort / signature detection
         logger.info("[5/6] Setting up signature detection …")
@@ -230,11 +234,16 @@ class IDSEngine:
 
         def _run_uvicorn():
             import uvicorn
+            ssl_kwargs = {}
+            if self.config.api.ssl_certfile and self.config.api.ssl_keyfile:
+                ssl_kwargs["ssl_certfile"] = self.config.api.ssl_certfile
+                ssl_kwargs["ssl_keyfile"] = self.config.api.ssl_keyfile
             uvicorn.run(
                 app,
                 host=self.config.api.host,
                 port=self.config.api.port,
                 log_level="warning",
+                **ssl_kwargs,
             )
 
         self._api_thread = threading.Thread(target=_run_uvicorn, daemon=True)
@@ -408,6 +417,10 @@ Examples:
         "--scaler", type=str, default=None,
         help="Path to fitted scaler (.pkl)",
     )
+    parser.add_argument(
+        "--require-ml-detector", action="store_true",
+        help="Fail startup if ML detector cannot be loaded",
+    )
 
     # API
     parser.add_argument(
@@ -442,6 +455,15 @@ def main() -> None:
         config.api.debug = True
     if args.port:
         config.api.port = args.port
+
+    random.seed(config.ml.random_state)
+    os.environ.setdefault("PYTHONHASHSEED", str(config.ml.random_state))
+    try:
+        import numpy as np
+
+        np.random.seed(config.ml.random_state)
+    except Exception:
+        pass
 
     # Logging
     setup_logging(config.log)

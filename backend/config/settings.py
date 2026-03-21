@@ -62,7 +62,7 @@ class CaptureConfig:
 class FeatureConfig:
     """Settings for the feature extraction pipeline."""
     flow_timeout: float = 120.0  # seconds before a flow is considered finished
-    activity_timeout: float = 5.0  # seconds of inactivity to close a flow
+    activity_timeout: float = 30.0  # seconds of inactivity to close a flow
     selected_features: List[str] = field(default_factory=lambda: [
         "flow_duration", "total_fwd_packets", "total_bwd_packets",
         "total_length_fwd_packets", "total_length_bwd_packets",
@@ -211,8 +211,8 @@ class DatabaseConfig:
     sqlite_path: Path = DATA_DIR / "ids.db"
     pg_host: str = "localhost"
     pg_port: int = 5432
-    pg_user: str = "ids"
-    pg_password: str = ""
+    pg_user: str = ""  # SECURITY FIX: Default empty, load from env
+    pg_password: str = ""  # SECURITY FIX: Never hardcode
     pg_database: str = "ids_db"
 
     @property
@@ -221,8 +221,11 @@ class DatabaseConfig:
             return f"sqlite:///{self.sqlite_path}"
         if self.pg_port <= 0 or self.pg_port > 65535:
             raise ValueError("pg_port must be in 1..65535")
+        from urllib.parse import quote
+        # URL-encode password to handle special characters
+        encoded_password = quote(self.pg_password, safe="")
         return (
-            f"postgresql://{self.pg_user}:{self.pg_password}"
+            f"postgresql://{self.pg_user}:{encoded_password}"
             f"@{self.pg_host}:{self.pg_port}/{self.pg_database}"
         )
 
@@ -247,6 +250,12 @@ class APIConfig:
     cors_origins: List[str] = field(
         default_factory=lambda: ["http://localhost:3000"]
     )
+    # HTTPS/TLS settings (SECURITY FIX)
+    use_https: bool = True  # Enforce HTTPS in production
+    ssl_certfile: Optional[str] = None  # Path to SSL certificate
+    ssl_keyfile: Optional[str] = None  # Path to SSL key file
+    ssl_ca_certs: Optional[str] = None  # CA bundle for client auth
+    require_client_cert: bool = False  # Mutual TLS
 
     def __post_init__(self) -> None:
         if self.port <= 0 or self.port > 65535:
@@ -298,6 +307,20 @@ def load_config() -> SystemConfig:
         cfg.api.debug = True
         cfg.log.log_level = "DEBUG"
 
+    # SECURITY FIX: Load database credentials from environment
+    # Never hardcode credentials in code or config files
+    if pg_user := os.getenv("IDS_POSTGRES_USER"):
+        cfg.database.pg_user = pg_user
+    if pg_password := os.getenv("IDS_POSTGRES_PASSWORD"):
+        cfg.database.pg_password = pg_password
+    if pg_host := os.getenv("IDS_POSTGRES_HOST"):
+        cfg.database.pg_host = pg_host
+    if pg_port_str := os.getenv("IDS_POSTGRES_PORT"):
+        try:
+            cfg.database.pg_port = int(pg_port_str)
+        except ValueError:
+            pass
+
     # Optional API auth token for production API access control.
     cfg.api.auth_token = os.getenv("IDS_API_TOKEN", cfg.api.auth_token)
     cfg.api.auth_secret = os.getenv("IDS_API_SECRET", cfg.api.auth_secret)
@@ -306,11 +329,39 @@ def load_config() -> SystemConfig:
     if os.getenv("IDS_DISABLE_AUTH"):
         cfg.api.require_auth = False
 
+    # HTTPS/TLS configuration (SECURITY FIX)
+    if ssl_cert := os.getenv("IDS_SSL_CERTFILE"):
+        cfg.api.ssl_certfile = ssl_cert
+    if ssl_key := os.getenv("IDS_SSL_KEYFILE"):
+        cfg.api.ssl_keyfile = ssl_key
+    if ssl_ca := os.getenv("IDS_SSL_CA_CERTS"):
+        cfg.api.ssl_ca_certs = ssl_ca
+    if os.getenv("IDS_REQUIRE_CLIENT_CERT"):
+        cfg.api.require_client_cert = True
+    if os.getenv("IDS_DISABLE_HTTPS"):
+        cfg.api.use_https = False
+
+    # CORS configuration (SECURITY FIX)
+    if cors_origins := os.getenv("IDS_CORS_ORIGINS"):
+        cfg.api.cors_origins = [o.strip() for o in cors_origins.split(",")]
+
+    if not cfg.api.cors_origins:
+        raise ValueError("IDS_CORS_ORIGINS cannot be empty")
+    if "*" in cfg.api.cors_origins and not cfg.api.debug:
+        raise ValueError("Wildcard CORS origin is not allowed outside debug mode")
+
+    if cfg.features.activity_timeout <= 0 or cfg.features.activity_timeout > cfg.features.flow_timeout:
+        raise ValueError("activity_timeout must be > 0 and <= flow_timeout")
+
     # Prefer environment variable for SMTP password over static config.
     smtp_pw = os.getenv("IDS_SMTP_PASSWORD")
     if smtp_pw is not None:
         cfg.notification.smtp_password = smtp_pw
     if cfg.notification.enable_email and not cfg.notification.smtp_password:
         cfg.notification.enable_email = False
+
+    strict_config = os.getenv("IDS_STRICT_CONFIG", "0").strip().lower() in {"1", "true", "yes"}
+    if strict_config and cfg.api.require_auth and not cfg.api.auth_secret and not cfg.api.auth_token:
+        raise ValueError("Auth enabled but IDS_API_SECRET or IDS_API_TOKEN is not configured")
 
     return cfg

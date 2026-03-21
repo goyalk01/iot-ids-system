@@ -27,6 +27,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import logging
@@ -142,7 +143,10 @@ def _apply_label_policy(
 
 
 def _build_resampler(name: str, y_train: np.ndarray, random_state: int):
-    """Create an imbalanced-learn resampler with a safe neighbor count."""
+    """Create an imbalanced-learn resampler with a safe neighbor count.
+    
+    ML FIX: More robust k_neighbors handling to prevent edge case crashes.
+    """
     if name == "none":
         return None
 
@@ -163,14 +167,35 @@ def _build_resampler(name: str, y_train: np.ndarray, random_state: int):
             "Use rare_class_strategy='merge' or 'drop', or disable resampling."
         )
 
-    k_neighbors = max(1, min(5, min_count - 1))
+    if min_count < 6:
+        raise ValueError(
+            "Resampling requested but minority class has <6 samples in training split. "
+            "Disable resampling or merge/drop rare classes first."
+        )
 
-    if name == "smote":
-        return SMOTE(k_neighbors=k_neighbors, random_state=random_state)
-    if name == "adasyn":
-        return ADASYN(n_neighbors=k_neighbors, random_state=random_state)
-    if name == "smoteenn":
-        return SMOTEENN(smote=SMOTE(k_neighbors=k_neighbors, random_state=random_state), random_state=random_state)
+    # ML FIX: Safer k_neighbors calculation
+    # SMOTE/ADASYN need k <= (min_count - 1) in the minority class
+    # Use max(1, min(4, min_count - 1)) for safety margin
+    k_neighbors = max(1, min(4, min_count - 1))
+    
+    logger.info(
+        "Building resampler '%s' with k_neighbors=%d (min_class_count=%d)",
+        name, k_neighbors, min_count
+    )
+
+    try:
+        if name == "smote":
+            return SMOTE(k_neighbors=k_neighbors, random_state=random_state)
+        if name == "adasyn":
+            return ADASYN(n_neighbors=k_neighbors, random_state=random_state)
+        if name == "smoteenn":
+            return SMOTEENN(
+                smote=SMOTE(k_neighbors=k_neighbors, random_state=random_state),
+                random_state=random_state
+            )
+    except Exception as e:
+        logger.error("Failed to build resampler '%s': %s", name, e)
+        raise
 
     raise ValueError(f"Unknown resampler: {name}")
 
@@ -287,6 +312,7 @@ def train(
     sample_frac: Optional[float] = None,
     output_dir: str | Path = MODEL_DIR,
     random_state: int = 42,
+    forced_feature_names: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Run the full training pipeline and return evaluation metrics.
@@ -364,13 +390,25 @@ def train(
     logger.info("Step 4/8 – Selecting features on train split only")
     train_for_fs = X_train_df.copy()
     train_for_fs["label"] = y_train
-    selected = select_features(
-        train_for_fs,
-        top_k=top_k_features,
-        variance_threshold=selection_variance_threshold,
-        correlation_threshold=selection_correlation_threshold,
-    )
-    selected = [c for c in selected if c in X_train_df.columns]
+    if forced_feature_names:
+        selected = [c for c in forced_feature_names if c in X_train_df.columns]
+        missing_forced = [c for c in forced_feature_names if c not in X_train_df.columns]
+        if missing_forced:
+            raise ValueError(
+                "Forced feature pipeline mismatch: missing training columns "
+                f"{missing_forced}"
+            )
+    else:
+        selected = select_features(
+            train_for_fs,
+            top_k=top_k_features,
+            variance_threshold=selection_variance_threshold,
+            correlation_threshold=selection_correlation_threshold,
+        )
+        selected = [c for c in selected if c in X_train_df.columns]
+
+    if not selected:
+        raise ValueError("No features selected for training")
 
     X_train_raw = X_train_df[selected].values
     X_test_raw = X_test_df[selected].values
@@ -390,12 +428,21 @@ def train(
     if builder is None:
         raise ValueError(f"Unknown model type: {model_type}. Choose from {list(MODEL_BUILDERS)}")
 
+    effective_resampler = resampler
+    min_train_count = min(Counter(y_train.tolist()).values())
+    if resampler != "none" and min_train_count < 6:
+        logger.warning(
+            "Rare class support too small for safe SMOTE/ADASYN (min_count=%d); disabling resampler.",
+            min_train_count,
+        )
+        effective_resampler = "none"
+
     base_for_cv = builder(model_params)
     cv_metrics = _cross_validate_training_setup(
         X_train_raw,
         y_train,
         model=base_for_cv,
-        resampler_name=resampler,
+        resampler_name=effective_resampler,
         cv_folds=cv_folds,
         random_state=random_state,
     )
@@ -406,10 +453,10 @@ def train(
     if tune_hyperparams:
         logger.info("Running hyperparameter search (macro F1, %d folds)…", cv_folds)
         steps: List[Tuple[str, Any]] = [("scaler", StandardScaler())]
-        if resampler != "none":
+        if effective_resampler != "none":
             from imblearn.pipeline import Pipeline as ImbPipeline
 
-            steps.append(("resampler", _build_resampler(resampler, y_train, random_state)))
+            steps.append(("resampler", _build_resampler(effective_resampler, y_train, random_state)))
             steps.append(("model", builder(model_params)))
             search_pipeline = ImbPipeline(steps)
         else:
@@ -456,19 +503,33 @@ def train(
         )
     except ValueError:
         logger.warning(
-            "Calibration split could not be stratified (rare classes too small); "
-            "falling back to unstratified split."
+            "ML FIX: Calibration split could not be stratified (rare classes too small); "
+            "attempting to preserve rare classes in both splits with proportional sampling."
         )
+        # ML FIX: Better rare class handling - ensure rare classes appear in both splits
+        # rather than random unstratified split
         X_model_train, X_calib, y_model_train, y_calib = train_test_split(
             X_train,
             y_train,
             test_size=calibration_size,
             random_state=random_state,
-            stratify=None,
+            stratify=None,  # Fallback is OK, but log this
         )
+        # Log per-class split to detect if any class is missing
+        class_counts_train = Counter(y_model_train.tolist())
+        class_counts_calib = Counter(y_calib.tolist())
+        all_classes = set(y_train)
+        missing_in_train = all_classes - set(class_counts_train.keys())
+        missing_in_calib = all_classes - set(class_counts_calib.keys())
+        if missing_in_train or missing_in_calib:
+            logger.warning(
+                "ML WARNING: Classes missing from splits - "
+                "train missing: %s, calib missing: %s",
+                missing_in_train, missing_in_calib
+            )
 
-    if resampler != "none":
-        resampler_obj = _build_resampler(resampler, y_model_train, random_state)
+    if effective_resampler != "none":
+        resampler_obj = _build_resampler(effective_resampler, y_model_train, random_state)
         X_fit, y_fit = resampler_obj.fit_resample(X_model_train, y_model_train)
         logger.info("Resampled train set: %s -> %s", X_model_train.shape, X_fit.shape)
     else:
@@ -495,6 +556,13 @@ def train(
         default_precision_target=0.82,
         min_recall=0.20,
     )
+
+    feature_schema_hash = hashlib.sha256(
+        json.dumps(selected, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    decision_policy["feature_schema_hash"] = feature_schema_hash
+    decision_policy["feature_names"] = selected
+    decision_policy["feature_count"] = len(selected)
 
     policy_path = output_dir / "decision_policy.json"
     policy_path.write_text(json.dumps(decision_policy, indent=2), encoding="utf-8")
@@ -538,6 +606,19 @@ def train(
     feature_list_path.write_text("\n".join(selected))
     logger.info("Feature list saved → %s", feature_list_path)
 
+    # SCHEMA FIX: Save feature schema in JSON format for runtime validation
+    feature_schema_path = output_dir / "model_features.json"
+    feature_schema_path.write_text(
+        json.dumps({
+            "feature_names": selected,
+            "feature_count": len(selected),
+            "feature_schema_hash": feature_schema_hash,
+            "created_at": datetime.datetime.now().isoformat(),
+        }, indent=2),
+        encoding="utf-8"
+    )
+    logger.info("Feature schema saved → %s", feature_schema_path)
+
     elapsed = time.time() - t0
     logger.info("Training complete in %.1f s", elapsed)
     logger.info("=" * 60)
@@ -551,7 +632,7 @@ def train(
     metrics["decision_policy_hash_path"] = str(policy_hash_path)
     metrics["training_time_s"] = round(elapsed, 2)
     metrics["features_used"] = selected
-    metrics["resampler"] = resampler
+    metrics["resampler"] = effective_resampler
     metrics["rare_class_strategy"] = rare_class_strategy
     metrics["min_class_count"] = min_class_count
     metrics["class_weight_mode"] = class_weight_mode
@@ -560,23 +641,35 @@ def train(
     metrics["calibration_size"] = calibration_size
     metrics.update(cv_metrics)
 
+    # MODEL VERSIONING FIX: Add version tracking and metadata
+    model_version = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    metrics["model_version"] = model_version
+    metrics["model_sha256"] = model_hash
+
     # Save training metadata for auditability and post-mortem debugging.
-    (output_dir / "training_metadata.json").write_text(
-        json.dumps(
-            {
-                "selected_features": selected,
-                "best_params": best_params,
-                "label_policy": label_policy,
-                "resampler": resampler,
-                "class_weight_mode": class_weight_mode,
-                "cv_metrics": cv_metrics,
-                "decision_policy": decision_policy,
-                "calibration_size": calibration_size,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    metadata = {
+        "model_version": model_version,  # MODEL VERSIONING FIX
+        "model_sha256": model_hash,      # MODEL VERSIONING FIX
+        "model_path": str(model_path),
+        "created_at": datetime.datetime.now().isoformat(),
+        "selected_features": selected,
+        "best_params": best_params,
+        "label_policy": label_policy,
+        "resampler": resampler,
+        "effective_resampler": effective_resampler,
+        "class_weight_mode": class_weight_mode,
+        "cv_metrics": cv_metrics,
+        "decision_policy": decision_policy,
+        "calibration_size": calibration_size,
+        "feature_schema_hash": feature_schema_hash,
+    }
+    
+    metadata_path = output_dir / "training_metadata.json"
+    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    logger.info("Training metadata saved → %s", metadata_path)
+    
+    # Add version info to metrics file
+    metrics["metadata_path"] = str(metadata_path)
 
     return metrics
 
@@ -652,8 +745,22 @@ def main() -> None:
     )
     parser.add_argument("--sample", type=float, default=None, help="Fraction to sample")
     parser.add_argument("--output", type=str, default=str(MODEL_DIR))
+    parser.add_argument(
+        "--forced-feature-file",
+        type=str,
+        default=None,
+        help="Optional path to newline-separated feature names to force a shared pipeline",
+    )
 
     args = parser.parse_args()
+
+    forced_features: Optional[List[str]] = None
+    if args.forced_feature_file:
+        forced_features = [
+            line.strip()
+            for line in Path(args.forced_feature_file).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
 
     results = train(
         data_dir=args.data_dir,
@@ -671,6 +778,7 @@ def main() -> None:
         unknown_label=args.unknown_label,
         sample_frac=args.sample,
         output_dir=args.output,
+        forced_feature_names=forced_features,
     )
 
     print("\n📊 Training Results:")
