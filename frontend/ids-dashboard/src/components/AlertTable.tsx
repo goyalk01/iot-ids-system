@@ -53,17 +53,17 @@ export function AlertTable({ alerts }: AlertTableProps) {
                 <span className={`px-2 py-0.5 rounded-full text-xs font-medium border ${
                   SEVERITY_STYLES[alert.severity] || SEVERITY_STYLES.medium
                 }`}>
-                  {alert.severity.toUpperCase()}
+                  {(alert.severity ?? 'medium').toUpperCase()}
                 </span>
               </td>
               <td className="py-2 px-2 font-medium">
-                {alert.attack_type}
+                {alert.attack_type ?? 'Unknown'}
               </td>
               <td className="py-2 px-2">
                 <span className={`px-2 py-0.5 rounded text-xs ${
                   METHOD_STYLES[alert.detection_method] || 'bg-slate-500/20 text-slate-400'
                 }`}>
-                  {alert.detection_method.toUpperCase()}
+                  {(alert.detection_method ?? 'unknown').toUpperCase()}
                 </span>
               </td>
               <td className="py-2 px-2 font-mono text-xs">

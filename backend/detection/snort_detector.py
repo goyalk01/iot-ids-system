@@ -132,13 +132,13 @@ def generate_default_rules(rules_dir: Path) -> Path:
         'classtype:attempted-dos; sid:1000006; rev:1;)',
     ]
 
-    with open(rules_file, "w") as f:
+    with open(rules_file, "w", encoding="utf-8") as f:
         f.write("# Auto-generated IDS Snort rules\n")
         f.write("# ================================\n\n")
         for rule in rules:
             f.write(rule + "\n\n")
 
-    logger.info("Generated %d Snort rules → %s", len(rules), rules_file)
+    logger.info("Generated %d Snort rules -> %s", len(rules), rules_file)
     return rules_file
 
 
@@ -288,7 +288,7 @@ class SnortManager:
             time.sleep(1)
 
         try:
-            with open(self.alert_file, "r") as f:
+            with open(self.alert_file, "r", encoding="utf-8", errors="replace") as f:
                 # Seek to end
                 f.seek(0, 2)
                 while self._running:

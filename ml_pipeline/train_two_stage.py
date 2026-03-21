@@ -69,7 +69,7 @@ def _build_resampler(name: str, y_train: np.ndarray, random_state: int):
             min_count,
         )
         return None
-    k_neighbors = max(1, min(5, min_count - 1))
+    k_neighbors = max(1, min(4, min_count - 1))
 
     if name == "smote":
         return SMOTE(k_neighbors=k_neighbors, random_state=random_state)
@@ -265,7 +265,7 @@ def train_two_stage(
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
-        format="[%(asctime)s] %(levelname)-8s %(name)s │ %(message)s",
+        format="[%(asctime)s] %(levelname)-8s %(name)s | %(message)s",
         datefmt="%H:%M:%S",
     )
 

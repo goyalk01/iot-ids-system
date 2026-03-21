@@ -143,3 +143,21 @@ Desktop.ini
 .history/
 *.tmp
 *.bak
+
+# Claude Code workspace
+.claude/
+
+# Additional test outputs
+junit.xml
+test-results/
+.coverage.lcov
+
+# Lock files
+*.lock
+poetry.lock
+
+# Compressed logs
+*.log.gz
+
+# Local environment overrides
+.env.local

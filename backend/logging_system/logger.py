@@ -84,7 +84,7 @@ def setup_logging(config: Optional[LogConfig] = None) -> logging.Logger:
     console = logging.StreamHandler(sys.stdout)
     console.setLevel(logging.DEBUG)
     console_fmt = logging.Formatter(
-        "[%(asctime)s] %(levelname)-8s %(name)-24s │ %(message)s",
+        "[%(asctime)s] %(levelname)-8s %(name)-24s | %(message)s",
         datefmt="%H:%M:%S",
     )
     console.setFormatter(console_fmt)
@@ -105,7 +105,7 @@ def setup_logging(config: Optional[LogConfig] = None) -> logging.Logger:
         file_handler.setFormatter(console_fmt)
     root_logger.addHandler(file_handler)
 
-    root_logger.info("Logging initialised – level=%s file=%s", config.log_level, config.log_file)
+    root_logger.info("Logging initialised - level=%s file=%s", config.log_level, config.log_file)
     return root_logger
 
 

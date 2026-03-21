@@ -35,12 +35,25 @@ export default function Dashboard() {
         fetch(`${API_BASE}/api/monitoring/metrics`, { headers: authHeaders }).catch(() => null),
       ]);
 
-      if (alertsRes?.ok) setAlerts(await alertsRes.json());
-      if (statsRes?.ok) setStats(await statsRes.json());
-      if (trafficRes?.ok) setTraffic(await trafficRes.json());
-      if (sysRes?.ok) setSystemStats(await sysRes.json());
-      if (modelRes?.ok) setModelInfo(await modelRes.json());
-      if (monitorRes?.ok) setMonitoring(await monitorRes.json());
+      // Safely parse JSON responses with error handling
+      if (alertsRes?.ok) {
+        try { setAlerts(await alertsRes.json()); } catch { /* malformed JSON */ }
+      }
+      if (statsRes?.ok) {
+        try { setStats(await statsRes.json()); } catch { /* malformed JSON */ }
+      }
+      if (trafficRes?.ok) {
+        try { setTraffic(await trafficRes.json()); } catch { /* malformed JSON */ }
+      }
+      if (sysRes?.ok) {
+        try { setSystemStats(await sysRes.json()); } catch { /* malformed JSON */ }
+      }
+      if (modelRes?.ok) {
+        try { setModelInfo(await modelRes.json()); } catch { /* malformed JSON */ }
+      }
+      if (monitorRes?.ok) {
+        try { setMonitoring(await monitorRes.json()); } catch { /* malformed JSON */ }
+      }
 
       setConnected(true);
       setLastUpdate(new Date().toLocaleTimeString());
@@ -56,23 +69,60 @@ export default function Dashboard() {
     return () => clearInterval(interval);
   }, [fetchData]);
 
-  // WebSocket for real-time alerts
+  // WebSocket for real-time alerts with reconnection
   useEffect(() => {
     let ws: WebSocket | null = null;
-    try {
-      const wsUrl = API_BASE.replace('http', 'ws') + '/ws/alerts';
-      const protocols = API_TOKEN ? [`token.${API_TOKEN}`] : undefined;
-      ws = protocols ? new WebSocket(wsUrl, protocols) : new WebSocket(wsUrl);
-      ws.onmessage = (event) => {
-        const alert: Alert = JSON.parse(event.data);
-        setAlerts((prev) => [alert, ...prev].slice(0, 100));
-      };
-      ws.onopen = () => setConnected(true);
-      ws.onclose = () => setConnected(false);
-    } catch {
-      // WebSocket not available
-    }
-    return () => ws?.close();
+    let reconnectTimeout: NodeJS.Timeout | null = null;
+    let reconnectAttempts = 0;
+    const maxReconnectAttempts = 5;
+
+    const connect = () => {
+      try {
+        // Fix: Use regex to properly convert http(s) to ws(s)
+        const wsUrl = API_BASE.replace(/^http/, 'ws') + '/ws/alerts';
+        const protocols = API_TOKEN ? [`token.${API_TOKEN}`] : undefined;
+        ws = protocols ? new WebSocket(wsUrl, protocols) : new WebSocket(wsUrl);
+
+        ws.onmessage = (event) => {
+          try {
+            const alert: Alert = JSON.parse(event.data);
+            setAlerts((prev) => [alert, ...prev].slice(0, 100));
+          } catch {
+            // Malformed JSON from WebSocket - ignore
+          }
+        };
+
+        ws.onopen = () => {
+          setConnected(true);
+          reconnectAttempts = 0; // Reset on successful connection
+        };
+
+        ws.onclose = () => {
+          setConnected(false);
+          // Attempt reconnection with exponential backoff
+          if (reconnectAttempts < maxReconnectAttempts) {
+            const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30000);
+            reconnectTimeout = setTimeout(() => {
+              reconnectAttempts++;
+              connect();
+            }, delay);
+          }
+        };
+
+        ws.onerror = () => {
+          // Error will trigger onclose, which handles reconnection
+        };
+      } catch {
+        // WebSocket not available
+      }
+    };
+
+    connect();
+
+    return () => {
+      if (reconnectTimeout) clearTimeout(reconnectTimeout);
+      ws?.close();
+    };
   }, []);
 
   return (

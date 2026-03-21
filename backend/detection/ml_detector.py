@@ -225,7 +225,7 @@ class MLDetector:
         self._loaded = True
         model_type = type(self._model).__name__
         logger.info(
-            "ML Detector ready – model=%s (%s), threshold=%.2f",
+            "ML Detector ready - model=%s (%s), threshold=%.2f",
             self.model_path.name,
             model_type,
             self.confidence_threshold,
@@ -306,7 +306,7 @@ class MLDetector:
         confidence, otherwise ``None``.
         """
         if not self._loaded:
-            logger.debug("Detector not loaded – skipping prediction.")
+            logger.debug("Detector not loaded - skipping prediction.")
             return None
 
         # SCHEMA FIX: Validate incoming features

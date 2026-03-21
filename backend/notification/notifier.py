@@ -59,7 +59,7 @@ class CLINotifier:
 
         print(
             f"\n{colour}{'=' * 60}{reset}\n"
-            f"{colour}[!] ALERT  –  {alert.get('attack_type', 'UNKNOWN')}{reset}\n"
+            f"{colour}[!] ALERT  -  {alert.get('attack_type', 'UNKNOWN')}{reset}\n"
             f"    Severity    : {colour}{sev.upper()}{reset}\n"
             f"    Method      : {alert.get('detection_method', '?')}\n"
             f"    Source      : {alert.get('source_ip', '?')}:{alert.get('source_port', '?')}\n"
@@ -120,7 +120,7 @@ class EmailNotifier:
             return
         try:
             subject = (
-                f"[IDS ALERT] {alert.get('severity', 'MEDIUM').upper()} – "
+                f"[IDS ALERT] {alert.get('severity', 'MEDIUM').upper()} - "
                 f"{alert.get('attack_type', 'Unknown')}"
             )
             body = json.dumps(alert, indent=2, default=str)

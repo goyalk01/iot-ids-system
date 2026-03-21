@@ -86,15 +86,17 @@ export function SystemInfo({ systemStats, modelInfo, monitoring }: SystemInfoPro
           <h3 className="text-sm font-semibold text-slate-300 mb-3">Monitoring</h3>
           <InfoRow
             label="Unknown Rate"
-            value={monitoring ? `${(monitoring.unknown_rate * 100).toFixed(1)}%` : '—'}
+            value={monitoring?.unknown_rate != null ? `${(monitoring.unknown_rate * 100).toFixed(1)}%` : '—'}
           />
           <InfoRow
             label="FPR / FNR"
-            value={monitoring ? `${(monitoring.fpr * 100).toFixed(1)}% / ${(monitoring.fnr * 100).toFixed(1)}%` : '—'}
+            value={monitoring?.fpr != null && monitoring?.fnr != null
+              ? `${(monitoring.fpr * 100).toFixed(1)}% / ${(monitoring.fnr * 100).toFixed(1)}%`
+              : '—'}
           />
           <InfoRow
             label="Drift Alerts"
-            value={monitoring ? String(monitoring.drift_alerts.length) : '—'}
+            value={monitoring?.drift_alerts ? String(monitoring.drift_alerts.length) : '—'}
           />
         </div>
       </div>

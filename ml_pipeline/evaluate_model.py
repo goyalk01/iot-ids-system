@@ -117,10 +117,10 @@ def full_evaluation(
     logger.info("=" * 60)
     logger.info("EVALUATION METRICS (IDS-AWARE)")
     logger.info("=" * 60)
-    logger.info("Accuracy           : %.4f  ⚠️ DO NOT USE FOR IDS DECISIONS", acc)
-    logger.info("Balanced Accuracy  : %.4f  ← Better for imbalanced data", bal_acc)
+    logger.info("Accuracy           : %.4f  [!] DO NOT USE FOR IDS DECISIONS", acc)
+    logger.info("Balanced Accuracy  : %.4f  <- Better for imbalanced data", bal_acc)
     logger.info("-" * 60)
-    logger.info("F1 Score  (MACRO)  : %.4f  ← PRIMARY METRIC FOR IDS", f1_macro)
+    logger.info("F1 Score  (MACRO)  : %.4f  <- PRIMARY METRIC FOR IDS", f1_macro)
     logger.info("F1 Score  (weighted): %.4f", f1_weighted)
     logger.info("Precision (macro/weighted): %.4f / %.4f", prec_macro, prec_weighted)
     logger.info("Recall    (macro/weighted): %.4f / %.4f", rec_macro, rec_weighted)
@@ -128,13 +128,13 @@ def full_evaluation(
 
     if weighted_macro_gap > 0.15:
         logger.warning(
-            "⚠️ MINORITY CLASS FAILURE DETECTED: weighted F1 (%.4f) >> macro F1 (%.4f). "
+            "[!] MINORITY CLASS FAILURE DETECTED: weighted F1 (%.4f) >> macro F1 (%.4f). "
             "Gap of %.4f indicates rare attack classes are poorly detected!",
             f1_weighted, f1_macro, weighted_macro_gap
         )
     if accuracy_macro_gap > 0.20:
         logger.warning(
-            "⚠️ ACCURACY IS MISLEADING: Accuracy (%.4f) >> Macro F1 (%.4f). "
+            "[!] ACCURACY IS MISLEADING: Accuracy (%.4f) >> Macro F1 (%.4f). "
             "Gap of %.4f suggests model is biased toward dominant class!",
             acc, f1_macro, accuracy_macro_gap
         )
@@ -311,7 +311,7 @@ def full_evaluation(
         # Try to save confusion matrix heatmap
         _save_confusion_matrix_plot(cm, target_names, output_dir / "confusion_matrix.png")
 
-        logger.info("Evaluation artefacts saved → %s", output_dir)
+        logger.info("Evaluation artefacts saved -> %s", output_dir)
 
     return metrics
 
@@ -341,6 +341,6 @@ def _save_confusion_matrix_plot(
         plt.tight_layout()
         plt.savefig(path, dpi=150)
         plt.close(fig)
-        logger.info("Confusion matrix plot saved → %s", path)
+        logger.info("Confusion matrix plot saved -> %s", path)
     except ImportError:
-        logger.debug("matplotlib/seaborn not installed – skipping plot.")
+        logger.debug("matplotlib/seaborn not installed - skipping plot.")

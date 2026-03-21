@@ -99,11 +99,11 @@ class IDSEngine:
         logger.info("=" * 60)
 
         # Database
-        logger.info("[1/6] Initialising database …")
+        logger.info("[1/6] Initialising database...")
         init_db(self.config)
 
         # Traffic capture
-        logger.info("[2/6] Setting up traffic capture …")
+        logger.info("[2/6] Setting up traffic capture...")
         if self.args.simulate:
             attack = getattr(self.args, "attack", "normal") or "normal"
             rate = getattr(self.args, "rate", 10.0) or 10.0
@@ -120,14 +120,14 @@ class IDSEngine:
             )
 
         # Feature extraction
-        logger.info("[3/6] Setting up feature extractor …")
+        logger.info("[3/6] Setting up feature extractor...")
         self.feature_extractor = FeatureExtractor(
             flow_timeout=self.config.features.flow_timeout,
             activity_timeout=self.config.features.activity_timeout,
         )
 
         # ML detector
-        logger.info("[4/6] Loading ML model …")
+        logger.info("[4/6] Loading ML model...")
         model_path = Path(self.args.model) if self.args.model else self.config.ml.model_path
         scaler_path = (
             Path(self.args.scaler) if getattr(self.args, "scaler", None)
@@ -187,7 +187,7 @@ class IDSEngine:
                 raise RuntimeError("ML detector is required but failed to load")
 
         # Snort / signature detection
-        logger.info("[5/6] Setting up signature detection …")
+        logger.info("[5/6] Setting up signature detection...")
         if self.args.simulate or not self.config.snort.enabled:
             self.snort = SimulatedSnort(alert_rate=0.3)
         else:
@@ -201,7 +201,7 @@ class IDSEngine:
             )
 
         # Alert processor + notification
-        logger.info("[6/6] Setting up alerting & notification …")
+        logger.info("[6/6] Setting up alerting & notification...")
         self.alert_processor = AlertProcessor(dedup_ttl=30.0)
         self.notifier = NotificationManager(self.config.notification)
         self.drift_monitor = DriftMonitor()
@@ -271,7 +271,7 @@ class IDSEngine:
             snort_thread.start()
 
         # Main packet processing loop
-        logger.info("Entering main detection loop (Ctrl+C to stop) …")
+        logger.info("Entering main detection loop (Ctrl+C to stop)...")
         try:
             for pkt in self.capture.packets():
                 if not self._running:
@@ -349,7 +349,7 @@ class IDSEngine:
     # ---- shutdown ---------------------------------------------------------
     def shutdown(self) -> None:
         """Gracefully stop all sub-systems."""
-        logger.info("Shutting down IDS …")
+        logger.info("Shutting down IDS...")
         self._running = False
 
         if self.capture:
@@ -457,7 +457,7 @@ def main() -> None:
     if args.debug:
         config.log.log_level = "DEBUG"
         config.api.debug = True
-    if args.port:
+    if args.port != 8000:  # Only override if user explicitly set a different port
         config.api.port = args.port
 
     random.seed(config.ml.random_state)

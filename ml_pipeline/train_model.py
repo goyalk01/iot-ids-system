@@ -352,12 +352,12 @@ def train(
 
     # 1. Load & clean
     logger.info("=" * 60)
-    logger.info("Step 1/8 – Loading dataset from %s", data_dir)
+    logger.info("Step 1/8 - Loading dataset from %s", data_dir)
     df = load_dataset(data_dir, sample_frac=sample_frac, random_state=random_state)
     df = clean_data(df)
 
     # 2. Label policy + encode labels
-    logger.info("Step 2/8 – Applying label policy and encoding labels")
+    logger.info("Step 2/8 - Applying label policy and encoding labels")
     original_labels = df["label"].astype(str).tolist()
     processed_labels, label_policy = _apply_label_policy(
         original_labels,
@@ -377,7 +377,7 @@ def train(
     df, label_encoder = encode_labels(df, encoder_path=le_path)
 
     # 3. Train / test split (before feature selection to avoid leakage)
-    logger.info("Step 3/8 – Train/test split (test=%.0f%%)", test_size * 100)
+    logger.info("Step 3/8 - Train/test split (test=%.0f%%)", test_size * 100)
     X_df = df.drop(columns=["label"])
     y = df["label"].values
     X_train_df, X_test_df, y_train, y_test = train_test_split(
@@ -389,7 +389,7 @@ def train(
     )
 
     # 4. Feature selection fitted on train only
-    logger.info("Step 4/8 – Selecting features on train split only")
+    logger.info("Step 4/8 - Selecting features on train split only")
     train_for_fs = X_train_df.copy()
     train_for_fs["label"] = y_train
     if forced_feature_names:
@@ -416,7 +416,7 @@ def train(
     X_test_raw = X_test_df[selected].values
 
     # 5. CV diagnostics with leakage-safe pipeline
-    logger.info("Step 5/8 – Running CV diagnostics (macro-focused)")
+    logger.info("Step 5/8 - Running CV diagnostics (macro-focused)")
     model_params: Dict[str, Any] = {"random_state": random_state}
 
     if class_weight_mode == "auto":
@@ -452,10 +452,10 @@ def train(
     )
 
     # 6. Hyper-parameter search (optional), scoring by macro-f1
-    logger.info("Step 6/8 – Training %s model", model_type)
+    logger.info("Step 6/8 - Training %s model", model_type)
     best_params: Dict[str, Any] = {}
     if tune_hyperparams:
-        logger.info("Running %s hyperparameter search (macro F1, %d folds)…", tune_strategy, cv_folds)
+        logger.info("Running %s hyperparameter search (macro F1, %d folds)...", tune_strategy, cv_folds)
         steps: List[Tuple[str, Any]] = [("scaler", StandardScaler())]
         if effective_resampler != "none":
             from imblearn.pipeline import Pipeline as ImbPipeline
@@ -504,7 +504,7 @@ def train(
     model = builder(final_params)
 
     # 7. Scale + resample train only + fit final model
-    logger.info("Step 7/8 – Scaling, calibration split, and final fit")
+    logger.info("Step 7/8 - Scaling, calibration split, and final fit")
     scaler_path = output_dir / "scaler.pkl"
     X_train, X_test, scaler = scale_features(
         X_train_raw, X_test_raw, selected, scaler_path=scaler_path,
@@ -602,7 +602,7 @@ def train(
     policy_hash_path.write_text(hashlib.sha256(policy_path.read_bytes()).hexdigest() + "\n", encoding="utf-8")
 
     # 8. Evaluation
-    logger.info("Step 8/8 – Evaluating model")
+    logger.info("Step 8/8 - Evaluating model")
     metrics = full_evaluation(
         model,
         X_test,
@@ -618,13 +618,13 @@ def train(
     model_filename = f"{model_type}_model.pkl"
     model_path = output_dir / model_filename
     joblib.dump(model, model_path)
-    logger.info("Model saved → %s", model_path)
+    logger.info("Model saved -> %s", model_path)
 
     # Save model checksum for runtime integrity verification.
     model_hash = hashlib.sha256(model_path.read_bytes()).hexdigest()
     model_hash_path = output_dir / f"{model_filename}.sha256"
     model_hash_path.write_text(model_hash + "\n", encoding="utf-8")
-    logger.info("Model SHA256 saved → %s", model_hash_path)
+    logger.info("Model SHA256 saved -> %s", model_hash_path)
 
     scaler_hash_path = output_dir / "scaler.pkl.sha256"
     scaler_hash_path.write_text(hashlib.sha256(scaler_path.read_bytes()).hexdigest() + "\n", encoding="utf-8")
@@ -635,7 +635,7 @@ def train(
     # Save feature list
     feature_list_path = output_dir / "feature_names.txt"
     feature_list_path.write_text("\n".join(selected))
-    logger.info("Feature list saved → %s", feature_list_path)
+    logger.info("Feature list saved -> %s", feature_list_path)
 
     # SCHEMA FIX: Save feature schema in JSON format for runtime validation
     feature_schema_path = output_dir / "model_features.json"
@@ -648,7 +648,7 @@ def train(
         }, indent=2),
         encoding="utf-8"
     )
-    logger.info("Feature schema saved → %s", feature_schema_path)
+    logger.info("Feature schema saved -> %s", feature_schema_path)
 
     elapsed = time.time() - t0
     logger.info("Training complete in %.1f s", elapsed)
@@ -697,7 +697,7 @@ def train(
     
     metadata_path = output_dir / "training_metadata.json"
     metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    logger.info("Training metadata saved → %s", metadata_path)
+    logger.info("Training metadata saved -> %s", metadata_path)
     
     # Add version info to metrics file
     metrics["metadata_path"] = str(metadata_path)
@@ -711,7 +711,7 @@ def train(
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
-        format="[%(asctime)s] %(levelname)-8s %(name)s │ %(message)s",
+        format="[%(asctime)s] %(levelname)-8s %(name)s | %(message)s",
         datefmt="%H:%M:%S",
     )
 

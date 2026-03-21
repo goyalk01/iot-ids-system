@@ -56,13 +56,13 @@ if [[ -d "$PROJECT_DIR/venv" ]]; then
 fi
 
 if [[ "$MODE" == "simulate" ]]; then
-    python main.py --simulate --attack "$ATTACK" $API_FLAG $DEBUG_FLAG
+    python main.py --simulate --attack "$ATTACK" ${API_FLAG:+"$API_FLAG"} ${DEBUG_FLAG:+"$DEBUG_FLAG"}
 else
     # Live capture requires root on Linux
     if [[ "$(uname)" == "Linux" ]] && [[ $EUID -ne 0 ]]; then
-        echo "[!] Live capture requires root. Re-running with sudo…"
-        exec sudo python main.py --interface "$INTERFACE" $API_FLAG $DEBUG_FLAG
+        echo "[!] Live capture requires root. Re-running with sudo..."
+        exec sudo python main.py --interface "$INTERFACE" ${API_FLAG:+"$API_FLAG"} ${DEBUG_FLAG:+"$DEBUG_FLAG"}
     else
-        python main.py --interface "$INTERFACE" $API_FLAG $DEBUG_FLAG
+        python main.py --interface "$INTERFACE" ${API_FLAG:+"$API_FLAG"} ${DEBUG_FLAG:+"$DEBUG_FLAG"}
     fi
 fi

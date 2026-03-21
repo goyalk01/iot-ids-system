@@ -147,7 +147,7 @@ def load_dataset(
 
     frames: List[pd.DataFrame] = []
     for fp in csv_files:
-        logger.info("Loading %s …", fp.name)
+        logger.info("Loading %s...", fp.name)
         df = pd.read_csv(fp, low_memory=False, encoding="utf-8", encoding_errors="replace")
         frames.append(df)
 
@@ -219,7 +219,7 @@ def encode_labels(
         import joblib
         Path(encoder_path).parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(le, encoder_path)
-        logger.info("LabelEncoder saved → %s", encoder_path)
+        logger.info("LabelEncoder saved -> %s", encoder_path)
 
     return df, le
 
@@ -244,6 +244,6 @@ def scale_features(
         Path(scaler_path).parent.mkdir(parents=True, exist_ok=True)
         artifact = {"scaler": scaler, "feature_names": feature_names}
         joblib.dump(artifact, scaler_path)
-        logger.info("Scaler saved → %s", scaler_path)
+        logger.info("Scaler saved -> %s", scaler_path)
 
     return X_train_scaled, X_test_scaled, scaler

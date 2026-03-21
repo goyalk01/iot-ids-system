@@ -147,7 +147,7 @@ iot-ids-system/
 ## Quick Start
 
 Prerequisites:
-- Python 3.10+
+- Python 3.11+
 - pip
 - tshark/tcpdump for live capture mode
 - Snort for signature mode outside simulation

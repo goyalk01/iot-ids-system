@@ -214,7 +214,8 @@ def create_app() -> FastAPI:
         x_api_token: Optional[str] = Header(default=None),
     ) -> AuthContext:
         if not config.api.require_auth:
-            return AuthContext(subject="anonymous", role="admin", expires_at=2**31 - 1)
+            # When auth is disabled, grant viewer role (not admin) for safety
+            return AuthContext(subject="anonymous", role="viewer", expires_at=2**31 - 1)
 
         token = _extract_token(authorization, x_api_token)
         if not token:
@@ -236,7 +237,8 @@ def create_app() -> FastAPI:
     def ws_token_ok(websocket: WebSocket) -> Optional[AuthContext]:
         """Validate WebSocket auth and return AuthContext with expiry info, or None on failure."""
         if not config.api.require_auth:
-            return AuthContext(subject="anonymous", role="admin", expires_at=2**31 - 1)
+            # When auth is disabled, grant viewer role (not admin) for safety
+            return AuthContext(subject="anonymous", role="viewer", expires_at=2**31 - 1)
         supplied = websocket.headers.get("authorization")
         x_api_key = websocket.headers.get("x-api-token")
         if not supplied and not x_api_key:
