@@ -23,9 +23,11 @@ import ipaddress
 import json
 import logging
 import re
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from queue import Empty, Queue
 from typing import Any, Callable, Dict, List, Optional
 
 from backend.database.models import Alert as AlertModel, init_db, session_scope
@@ -90,7 +92,14 @@ def classify_severity(
         return "low"
 
     # ML-based severity
-    base = _ML_SEVERITY_MAP.get(attack_type, "medium")
+    base = _ML_SEVERITY_MAP.get(attack_type)
+    if base is None:
+        if confidence >= 0.95:
+            base = "high"
+        elif confidence >= 0.80:
+            base = "medium"
+        else:
+            base = "low"
     # Upgrade severity if confidence is very high
     if confidence >= 0.95 and base == "medium":
         return "high"
@@ -179,6 +188,8 @@ class AlertProcessor:
         self,
         dedup_ttl: float = 30.0,
         store_benign: bool = False,
+        async_persist: bool = True,
+        persist_queue_size: int = 10_000,
     ) -> None:
         self._dedup = _DedupCache(ttl=dedup_ttl)
         self._callbacks: List[Callable[[Dict[str, Any]], None]] = []
@@ -188,8 +199,16 @@ class AlertProcessor:
             "attacks_detected": 0,
             "duplicates_skipped": 0,
             "db_writes": 0,
+            "db_write_failures": 0,
         }
+        self._async_persist = bool(async_persist)
+        self._persist_queue: "Queue[Dict[str, Any]]" = Queue(maxsize=max(100, int(persist_queue_size)))
+        self._persist_running = True
+        self._persist_thread: Optional[threading.Thread] = None
         init_db()
+        if self._async_persist:
+            self._persist_thread = threading.Thread(target=self._persist_loop, daemon=True)
+            self._persist_thread.start()
 
     # ---- callbacks --------------------------------------------------------
     def on_alert(self, callback: Callable[[Dict[str, Any]], None]) -> None:
@@ -350,7 +369,16 @@ class AlertProcessor:
 
     # ---- persistence ------------------------------------------------------
     def _persist(self, alert_dict: Dict[str, Any]) -> None:
-        """Write alert to the database."""
+        """Write alert to the database (async queue by default)."""
+        if self._async_persist:
+            try:
+                self._persist_queue.put_nowait(dict(alert_dict))
+                return
+            except Exception:
+                logger.warning("Persist queue full, falling back to sync DB write")
+        self._persist_sync(alert_dict)
+
+    def _persist_sync(self, alert_dict: Dict[str, Any]) -> None:
         try:
             with session_scope() as session:
                 record = AlertModel(
@@ -368,7 +396,24 @@ class AlertProcessor:
                 session.add(record)
             self._stats["db_writes"] += 1
         except Exception as exc:
+            self._stats["db_write_failures"] += 1
             logger.error("Failed to persist alert: %s", exc)
+
+    def _persist_loop(self) -> None:
+        while self._persist_running or not self._persist_queue.empty():
+            try:
+                item = self._persist_queue.get(timeout=0.5)
+            except Empty:
+                continue
+            try:
+                self._persist_sync(item)
+            finally:
+                self._persist_queue.task_done()
+
+    def shutdown(self, timeout: float = 2.0) -> None:
+        self._persist_running = False
+        if self._persist_thread and self._persist_thread.is_alive():
+            self._persist_thread.join(timeout=timeout)
 
     # ---- stats ------------------------------------------------------------
     @property

@@ -363,6 +363,10 @@ class IDSEngine:
             logger.info("Flushed %d remaining flows", len(remaining))
 
         if self.alert_processor:
+            try:
+                self.alert_processor.shutdown()
+            except Exception:
+                pass
             stats = self.alert_processor.stats
             logger.info("Alert stats: %s", stats)
 

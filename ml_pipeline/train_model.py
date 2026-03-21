@@ -42,7 +42,7 @@ import joblib
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import make_scorer, f1_score
-from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_validate, train_test_split
+from sklearn.model_selection import GridSearchCV, RandomizedSearchCV, StratifiedKFold, cross_validate, train_test_split
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline as SkPipeline
 from sklearn.preprocessing import StandardScaler
@@ -313,6 +313,8 @@ def train(
     output_dir: str | Path = MODEL_DIR,
     random_state: int = 42,
     forced_feature_names: Optional[List[str]] = None,
+    tune_strategy: str = "random",
+    tune_iterations: int = 12,
 ) -> Dict[str, Any]:
     """
     Run the full training pipeline and return evaluation metrics.
@@ -427,6 +429,8 @@ def train(
     builder = MODEL_BUILDERS.get(model_type)
     if builder is None:
         raise ValueError(f"Unknown model type: {model_type}. Choose from {list(MODEL_BUILDERS)}")
+    if model_type == "knn":
+        logger.warning("KNN selected: inference latency and memory usage are high for real-time IDS workloads.")
 
     effective_resampler = resampler
     min_train_count = min(Counter(y_train.tolist()).values())
@@ -451,7 +455,7 @@ def train(
     logger.info("Step 6/8 – Training %s model", model_type)
     best_params: Dict[str, Any] = {}
     if tune_hyperparams:
-        logger.info("Running hyperparameter search (macro F1, %d folds)…", cv_folds)
+        logger.info("Running %s hyperparameter search (macro F1, %d folds)…", tune_strategy, cv_folds)
         steps: List[Tuple[str, Any]] = [("scaler", StandardScaler())]
         if effective_resampler != "none":
             from imblearn.pipeline import Pipeline as ImbPipeline
@@ -466,18 +470,31 @@ def train(
         raw_grid = HP_GRIDS.get(model_type, {})
         param_grid = {f"model__{k}": v for k, v in raw_grid.items()}
 
-        gs = GridSearchCV(
-            search_pipeline,
-            param_grid=param_grid,
-            cv=StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_state),
-            scoring=make_scorer(f1_score, average="macro", zero_division=0),
-            n_jobs=-1,
-            verbose=1,
-        )
-        gs.fit(X_train_raw, y_train)
+        if tune_strategy == "grid":
+            searcher = GridSearchCV(
+                search_pipeline,
+                param_grid=param_grid,
+                cv=StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_state),
+                scoring=make_scorer(f1_score, average="macro", zero_division=0),
+                n_jobs=-1,
+                verbose=1,
+            )
+        else:
+            searcher = RandomizedSearchCV(
+                search_pipeline,
+                param_distributions=param_grid,
+                n_iter=max(1, int(tune_iterations)),
+                cv=StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_state),
+                scoring=make_scorer(f1_score, average="macro", zero_division=0),
+                n_jobs=-1,
+                random_state=random_state,
+                verbose=1,
+            )
+
+        searcher.fit(X_train_raw, y_train)
         best_params = {
             k.replace("model__", ""): v
-            for k, v in gs.best_params_.items()
+            for k, v in searcher.best_params_.items()
             if k.startswith("model__")
         }
         logger.info("Best model params: %s", best_params)
@@ -506,15 +523,29 @@ def train(
             "ML FIX: Calibration split could not be stratified (rare classes too small); "
             "attempting to preserve rare classes in both splits with proportional sampling."
         )
-        # ML FIX: Better rare class handling - ensure rare classes appear in both splits
-        # rather than random unstratified split
-        X_model_train, X_calib, y_model_train, y_calib = train_test_split(
-            X_train,
-            y_train,
-            test_size=calibration_size,
-            random_state=random_state,
-            stratify=None,  # Fallback is OK, but log this
-        )
+        # Fallback split keeps at least one sample per class in calibration when possible.
+        y_arr = np.asarray(y_train)
+        rng = np.random.default_rng(random_state)
+        calib_idx: List[int] = []
+        train_idx: List[int] = []
+        for cls in np.unique(y_arr):
+            cls_idx = np.where(y_arr == cls)[0]
+            cls_idx = rng.permutation(cls_idx)
+            if len(cls_idx) <= 1:
+                train_idx.extend(cls_idx.tolist())
+                continue
+            take = int(round(len(cls_idx) * calibration_size))
+            take = max(1, min(take, len(cls_idx) - 1))
+            calib_idx.extend(cls_idx[:take].tolist())
+            train_idx.extend(cls_idx[take:].tolist())
+
+        X_model_train = X_train[np.asarray(train_idx, dtype=int)]
+        y_model_train = y_arr[np.asarray(train_idx, dtype=int)]
+        X_calib = X_train[np.asarray(calib_idx, dtype=int)]
+        y_calib = y_arr[np.asarray(calib_idx, dtype=int)]
+
+        if len(y_calib) == 0 or len(np.unique(y_calib)) == 0:
+            raise ValueError("Calibration split failed to produce usable samples")
         # Log per-class split to detect if any class is missing
         class_counts_train = Counter(y_model_train.tolist())
         class_counts_calib = Counter(y_calib.tolist())
@@ -699,6 +730,19 @@ def main() -> None:
     parser.add_argument("--cv-folds", type=int, default=5)
     parser.add_argument("--tune", action="store_true", help="Run hyper-parameter search")
     parser.add_argument(
+        "--tune-strategy",
+        type=str,
+        default="random",
+        choices=["random", "grid"],
+        help="Hyper-parameter search strategy when --tune is enabled",
+    )
+    parser.add_argument(
+        "--tune-iterations",
+        type=int,
+        default=12,
+        help="Number of parameter samples for randomized tuning",
+    )
+    parser.add_argument(
         "--resampler",
         type=str,
         default="smote",
@@ -779,6 +823,8 @@ def main() -> None:
         sample_frac=args.sample,
         output_dir=args.output,
         forced_feature_names=forced_features,
+        tune_strategy=args.tune_strategy,
+        tune_iterations=args.tune_iterations,
     )
 
     print("\n📊 Training Results:")

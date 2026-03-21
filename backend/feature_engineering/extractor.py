@@ -24,8 +24,9 @@ import hashlib
 import json
 import logging
 import math
+import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -115,19 +116,20 @@ class FlowRecord:
         self.last_time = ts
 
         # Direction-specific counters
+        ip_header_len = 40 if ":" in str(pkt.source_ip) else 20
         if is_forward:
             if self.fwd_packets > 0:
                 self.fwd_iats.append(ts - self._last_fwd_time)
             self.fwd_packets += 1
             self.fwd_lengths.append(float(length))
-            self.fwd_header_bytes += 20  # approximate
+            self.fwd_header_bytes += ip_header_len  # approximate
             self._last_fwd_time = ts
         else:
             if self.bwd_packets > 0:
                 self.bwd_iats.append(ts - self._last_bwd_time)
             self.bwd_packets += 1
             self.bwd_lengths.append(float(length))
-            self.bwd_header_bytes += 20
+            self.bwd_header_bytes += ip_header_len
             self._last_bwd_time = ts
 
         # Flag counting
@@ -289,13 +291,21 @@ class FeatureExtractor:
         self,
         flow_timeout: float = 120.0,
         activity_timeout: float = 5.0,
+        max_flows: int = 100_000,
+        expiry_interval: float = 2.0,
     ) -> None:
         self.flow_timeout = flow_timeout
         self.activity_timeout = activity_timeout
-        self._flows: Dict[FlowKey, FlowRecord] = {}
+        self.max_flows = max(1, int(max_flows))
+        self.expiry_interval = max(0.5, float(expiry_interval))
+        self._flows: "OrderedDict[FlowKey, FlowRecord]" = OrderedDict()
         self._initiators: Dict[FlowKey, str] = {}
         self._pending: List[Dict[str, float]] = []
-        self._stats = {"packets_processed": 0, "flows_emitted": 0}
+        self._stats = {"packets_processed": 0, "flows_emitted": 0, "flows_evicted": 0}
+        self._lock = threading.Lock()
+        self._running = True
+        self._expiry_thread = threading.Thread(target=self._expiry_loop, daemon=True)
+        self._expiry_thread.start()
 
     # ---- internal ---------------------------------------------------------
     def _flow_key(self, pkt: PacketData) -> Tuple[FlowKey, bool]:
@@ -334,14 +344,23 @@ class FeatureExtractor:
         self._stats["packets_processed"] += 1
         key, is_forward = self._flow_key(pkt)
 
-        if key not in self._flows:
-            self._flows[key] = FlowRecord(key=key)
+        with self._lock:
+            if key not in self._flows:
+                if len(self._flows) >= self.max_flows:
+                    # Evict oldest flow to bound memory under high-cardinality attacks.
+                    evicted_key, evicted_flow = self._flows.popitem(last=False)
+                    self._pending.append(evicted_flow.to_feature_dict())
+                    self._stats["flows_emitted"] += 1
+                    self._stats["flows_evicted"] += 1
+                    logger.warning("Flow table full; evicted oldest flow key=%s", evicted_key)
+                self._flows[key] = FlowRecord(key=key)
 
-        flow = self._flows[key]
-        flow.update(pkt, is_forward)
+            flow = self._flows[key]
+            flow.update(pkt, is_forward)
+            self._flows.move_to_end(key, last=True)
 
-        # Check expiry
-        expired = self._expire_flows(pkt.timestamp)
+            # Check expiry
+            expired = self._expire_flows(pkt.timestamp)
         if expired:
             # Queue extras so callers can retrieve them
             if len(expired) > 1:
@@ -351,18 +370,35 @@ class FeatureExtractor:
 
     def drain_pending(self) -> List[Dict[str, float]]:
         """Return and clear any feature dicts queued from multi-expiry events."""
-        pending = list(self._pending)
-        self._pending.clear()
+        with self._lock:
+            pending = list(self._pending)
+            self._pending.clear()
         return pending
 
     def flush(self) -> List[Dict[str, float]]:
         """Force-expire all open flows and return their feature dicts."""
+        self._running = False
         results = []
-        for flow in list(self._flows.values()):
-            results.append(flow.to_feature_dict())
-            self._stats["flows_emitted"] += 1
-        self._flows.clear()
+        with self._lock:
+            for flow in list(self._flows.values()):
+                results.append(flow.to_feature_dict())
+                self._stats["flows_emitted"] += 1
+            self._flows.clear()
+            if self._pending:
+                results.extend(self._pending)
+                self._pending.clear()
         return results
+
+    def _expiry_loop(self) -> None:
+        while self._running:
+            try:
+                with self._lock:
+                    expired = self._expire_flows(time.time())
+                    if expired:
+                        self._pending.extend(expired)
+            except Exception as exc:
+                logger.debug("Background expiry loop error: %s", exc)
+            time.sleep(self.expiry_interval)
 
     def _expire_flows(self, now: float) -> List[Dict[str, float]]:
         """Expire flows that exceed timeout thresholds."""
@@ -385,7 +421,10 @@ class FeatureExtractor:
 
     @property
     def stats(self) -> Dict[str, int]:
-        return dict(self._stats)
+        with self._lock:
+            out = dict(self._stats)
+            out["active_flows"] = len(self._flows)
+        return out
 
 
 # ---------------------------------------------------------------------------

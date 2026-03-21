@@ -28,6 +28,8 @@ class AuthContext:
 
 _revoked_tokens: Dict[str, int] = {}
 _revoked_lock = threading.Lock()
+_LAST_PURGE_TS: int = 0
+_PURGE_INTERVAL_S: int = 60
 
 
 def _purge_expired_revocations(now: Optional[int] = None) -> None:
@@ -56,8 +58,12 @@ def revoke_token(token: str, secret: str) -> bool:
 def is_token_revoked(jti: str) -> bool:
     if not jti:
         return False
+    global _LAST_PURGE_TS
     with _revoked_lock:
-        _purge_expired_revocations()
+        now = int(time.time())
+        if now - _LAST_PURGE_TS >= _PURGE_INTERVAL_S:
+            _purge_expired_revocations(now)
+            _LAST_PURGE_TS = now
         return jti in _revoked_tokens
 
 
