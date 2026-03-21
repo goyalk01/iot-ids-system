@@ -378,6 +378,8 @@ class FeatureExtractor:
     def flush(self) -> List[Dict[str, float]]:
         """Force-expire all open flows and return their feature dicts."""
         self._running = False
+        if self._expiry_thread.is_alive():
+            self._expiry_thread.join(timeout=max(1.0, self.expiry_interval * 2.0))
         results = []
         with self._lock:
             for flow in list(self._flows.values()):

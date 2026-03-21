@@ -187,6 +187,7 @@ def create_app() -> FastAPI:
     )
 
     active_ws_clients: Dict[str, int] = {}
+    ws_clients_lock = asyncio.Lock()
 
     @app.middleware("http")
     async def limit_request_body(request, call_next):
@@ -413,9 +414,10 @@ def create_app() -> FastAPI:
     @app.websocket("/ws/alerts")
     async def ws_alerts(websocket: WebSocket):
         client_key = ws_client_key(websocket)
-        if active_ws_clients.get(client_key, 0) >= 3:
-            await websocket.close(code=1008, reason="Too many concurrent connections")
-            return
+        async with ws_clients_lock:
+            if active_ws_clients.get(client_key, 0) >= 3:
+                await websocket.close(code=1008, reason="Too many concurrent connections")
+                return
 
         ok, _retry_after = limiter.check(websocket)
         if not ok:
@@ -427,7 +429,8 @@ def create_app() -> FastAPI:
             await websocket.close(code=1008)
             return
         await websocket.accept()
-        active_ws_clients[client_key] = active_ws_clients.get(client_key, 0) + 1
+        async with ws_clients_lock:
+            active_ws_clients[client_key] = active_ws_clients.get(client_key, 0) + 1
         logger.info("WebSocket client connected")
 
         # Track expiry for periodic re-validation
@@ -481,10 +484,11 @@ def create_app() -> FastAPI:
         except Exception as exc:
             logger.debug("WebSocket closed: %s", exc)
         finally:
-            current = active_ws_clients.get(client_key, 0)
-            if current <= 1:
-                active_ws_clients.pop(client_key, None)
-            else:
-                active_ws_clients[client_key] = current - 1
+            async with ws_clients_lock:
+                current = active_ws_clients.get(client_key, 0)
+                if current <= 1:
+                    active_ws_clients.pop(client_key, None)
+                else:
+                    active_ws_clients[client_key] = current - 1
 
     return app

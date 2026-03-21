@@ -365,8 +365,8 @@ class IDSEngine:
         if self.alert_processor:
             try:
                 self.alert_processor.shutdown()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Alert processor shutdown raised an exception: %s", exc)
             stats = self.alert_processor.stats
             logger.info("Alert stats: %s", stats)
 
@@ -466,8 +466,8 @@ def main() -> None:
         import numpy as np
 
         np.random.seed(config.ml.random_state)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to set NumPy random seed: %s", exc)
 
     # Logging
     setup_logging(config.log)

@@ -1,125 +1,106 @@
 #!/usr/bin/env bash
-# ============================================================
-# Raspberry Pi Dependency Installation Script
-# ============================================================
-# Tested on: Raspberry Pi 4, Raspberry Pi OS (64-bit, Bookworm)
-# Run as root: sudo bash install_dependencies.sh
-# ============================================================
+# Raspberry Pi lightweight installer for IoT IDS
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+VENV_PATH="${PROJECT_ROOT}/.venv"
+LIGHTWEIGHT_MODE=1
+INSTALL_SNORT=1
+INSTALL_TEST_TOOLS=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --full)
+            LIGHTWEIGHT_MODE=0
+            INSTALL_TEST_TOOLS=1
+            ;;
+        --no-snort)
+            INSTALL_SNORT=0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+if command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+else
+    SUDO=""
+fi
+TARGET_USER="${SUDO_USER:-${USER}}"
+
 echo "========================================"
-echo "  IoT IDS – Raspberry Pi Setup"
+echo "IoT IDS Raspberry Pi Installer"
+echo "Project root: ${PROJECT_ROOT}"
+echo "Mode: $([[ ${LIGHTWEIGHT_MODE} -eq 1 ]] && echo lightweight || echo full)"
 echo "========================================"
 
-# Check we're running as root
-if [[ $EUID -ne 0 ]]; then
-    echo "Error: This script must be run as root (sudo)." >&2
+if [[ ! -f "${PROJECT_ROOT}/requirements.txt" ]]; then
+    echo "ERROR: requirements.txt not found under ${PROJECT_ROOT}" >&2
     exit 1
 fi
 
-# System update
-echo "[1/7] Updating system packages …"
-apt-get update -y
-apt-get upgrade -y
+echo "[1/6] Updating apt package index"
+export DEBIAN_FRONTEND=noninteractive
+${SUDO} apt-get update -y
 
-# Essential build tools
-echo "[2/7] Installing build essentials …"
-apt-get install -y \
-    build-essential \
-    python3 \
-    python3-pip \
-    python3-venv \
-    python3-dev \
-    git \
-    curl \
-    wget \
-    libffi-dev \
-    libssl-dev \
-    libbz2-dev \
-    libsqlite3-dev
+echo "[2/6] Installing system packages"
+BASE_PACKAGES=(
+    python3
+    python3-pip
+    python3-venv
+    python3-dev
+    git
+    curl
+    ca-certificates
+    build-essential
+    libffi-dev
+    libssl-dev
+    libpcap-dev
+    tcpdump
+    tshark
+)
+${SUDO} apt-get install -y "${BASE_PACKAGES[@]}"
 
-# Network tools
-echo "[3/7] Installing network capture tools …"
-apt-get install -y \
-    tcpdump \
-    tshark \
-    libpcap-dev \
-    net-tools \
-    nmap
-
-# Snort
-echo "[4/7] Installing Snort …"
-apt-get install -y snort || {
-    echo "Warning: Snort not available in repos. Attempting manual install …"
-    apt-get install -y libdaq-dev libdnet-dev libluajit-5.1-dev libpcre3-dev zlib1g-dev
-    echo "Please install Snort manually from https://www.snort.org/downloads"
-}
-
-# Python virtual environment
-echo "[5/7] Setting up Python virtual environment …"
-INSTALL_DIR="/opt/iot-ids-system"
-if [[ ! -d "$INSTALL_DIR" ]]; then
-    echo "Error: Project not found at $INSTALL_DIR"
-    echo "Clone the project first: git clone <repo> $INSTALL_DIR"
-    # Continue anyway for dependency installation
+if [[ ${INSTALL_SNORT} -eq 1 ]]; then
+    echo "[3/6] Installing Snort (optional runtime component)"
+    if ! ${SUDO} apt-get install -y snort; then
+        echo "WARN: snort package not available; IDS can still run in simulated mode"
+    fi
+else
+    echo "[3/6] Skipping Snort installation (--no-snort)"
 fi
 
-if [[ -d "$INSTALL_DIR" ]]; then
-    cd "$INSTALL_DIR"
-    python3 -m venv venv
-    source venv/bin/activate
-    pip install --upgrade pip setuptools wheel
-    pip install -r requirements.txt
+if [[ ${LIGHTWEIGHT_MODE} -eq 0 && ${INSTALL_TEST_TOOLS} -eq 1 ]]; then
+    echo "[4/6] Installing optional test tools"
+    ${SUDO} apt-get install -y hping3 nmap hydra || true
+else
+    echo "[4/6] Skipping heavy/test tools (lightweight mode)"
 fi
 
-# Attack simulation tools (for testing)
-echo "[6/7] Installing attack simulation tools …"
-apt-get install -y hping3 hydra || {
-    echo "Warning: Some attack tools not available. Install manually if needed."
-}
+echo "[5/6] Creating/refreshing Python virtual environment"
+python3 -m venv "${VENV_PATH}"
+"${VENV_PATH}/bin/python" -m pip install --upgrade pip setuptools wheel
+"${VENV_PATH}/bin/python" -m pip install -r "${PROJECT_ROOT}/requirements.txt"
 
-# System monitoring
-echo "[7/7] Installing monitoring tools …"
-apt-get install -y htop iotop sysstat
+echo "[6/6] Setting capture permissions for current user"
+if getent group wireshark >/dev/null 2>&1; then
+    ${SUDO} usermod -a -G wireshark "${TARGET_USER}" || true
+fi
+if command -v setcap >/dev/null 2>&1; then
+    DUMPCAP_BIN="$(command -v dumpcap || true)"
+    if [[ -n "${DUMPCAP_BIN}" ]]; then
+        ${SUDO} setcap cap_net_raw,cap_net_admin=eip "${DUMPCAP_BIN}" || true
+    fi
+fi
 
-# Create systemd service
-echo "Creating systemd service …"
-cat > /etc/systemd/system/iot-ids.service << 'EOF'
-[Unit]
-Description=IoT Intrusion Detection System
-After=network.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/opt/iot-ids-system
-Environment=IDS_INTERFACE=eth0
-ExecStart=/opt/iot-ids-system/venv/bin/python main.py --interface eth0 --api
-Restart=always
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-# Resource limits for Raspberry Pi
-MemoryMax=512M
-CPUQuota=80%
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-echo "Service created. Enable with: sudo systemctl enable iot-ids"
-
-echo ""
-echo "========================================"
-echo "  Installation Complete!"
-echo "========================================"
-echo ""
+echo
+echo "Installation complete."
 echo "Next steps:"
-echo "  1. Clone project to /opt/iot-ids-system"
-echo "  2. Place CICIDS2017 dataset in data/cicids2017/"
-echo "  3. Train the model: python -m ml_pipeline.train_model"
-echo "  4. Start the IDS:   sudo python main.py --interface eth0 --api"
-echo "  5. Or use systemd:  sudo systemctl start iot-ids"
-echo ""
+echo "  1) Optional logout/login to refresh wireshark group permissions"
+echo "  2) Run: bash raspberry_pi/run_ids.sh --simulate"
+echo "  3) For live capture: bash raspberry_pi/run_ids.sh --live --interface eth0"

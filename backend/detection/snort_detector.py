@@ -300,8 +300,8 @@ class SnortManager:
                     if alert:
                         try:
                             self._alert_queue.put_nowait(alert)
-                        except Exception:
-                            pass  # queue full
+                        except Exception as exc:
+                            logger.debug("Dropping Snort alert because queue is full: %s", exc)
         except Exception as exc:
             logger.error("Alert tailing error: %s", exc)
 

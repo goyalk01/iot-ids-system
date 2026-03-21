@@ -1,0 +1,20 @@
+[Unit]
+Description=IoT IDS (Raspberry Pi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/opt/iot-ids-system
+Environment=IDS_INTERFACE=eth0
+Environment=IDS_STRICT_CONFIG=0
+ExecStart=/bin/bash /opt/iot-ids-system/raspberry_pi/run_ids.sh --live --interface ${IDS_INTERFACE}
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

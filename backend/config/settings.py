@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import os
 import re
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
+
+
+logger = logging.getLogger("ids.config")
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +105,7 @@ class MLConfig:
     scaler_path: Path = MODEL_DIR / "scaler.pkl"
     label_encoder_path: Path = MODEL_DIR / "label_encoder.pkl"
     decision_policy_path: Path = MODEL_DIR / "decision_policy.json"
-    model_hash_path: Path = MODEL_DIR / "rf_model.sha256"
+    model_hash_path: Path = MODEL_DIR / "rf_model.pkl.sha256"
     enforce_model_integrity: bool = True
     strict_feature_schema: bool = True
     enable_two_stage: bool = False
@@ -303,7 +307,8 @@ def load_config() -> SystemConfig:
             path_part = db_url.replace("sqlite:///", "")
             if path_part:
                 cfg.database.sqlite_path = Path(path_part)
-    if os.getenv("IDS_DEBUG"):
+    debug_env = os.getenv("IDS_DEBUG")
+    if debug_env and debug_env.strip().lower() in {"1", "true", "yes", "on"}:
         cfg.api.debug = True
         cfg.log.log_level = "DEBUG"
 
@@ -319,7 +324,7 @@ def load_config() -> SystemConfig:
         try:
             cfg.database.pg_port = int(pg_port_str)
         except ValueError:
-            pass
+            logger.warning("Invalid IDS_POSTGRES_PORT=%r; keeping default port %d", pg_port_str, cfg.database.pg_port)
 
     # Optional API auth token for production API access control.
     cfg.api.auth_token = os.getenv("IDS_API_TOKEN", cfg.api.auth_token)

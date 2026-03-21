@@ -162,8 +162,8 @@ class PySharkCapture:
                     if parsed:
                         try:
                             self._packet_queue.put_nowait(parsed)
-                        except Exception:
-                            pass  # queue full – drop
+                        except Exception as exc:
+                            logger.debug("Dropping captured packet because queue is full: %s", exc)
             except Exception as exc:
                 logger.error("Capture loop error: %s", exc)
             finally:
@@ -183,8 +183,8 @@ class PySharkCapture:
         if self._capture:
             try:
                 self._capture.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to close PyShark capture cleanly: %s", exc)
         logger.info("PyShark capture stopped.")
 
     def packets(self, timeout: float = 1.0) -> Generator[PacketData, None, None]:
@@ -253,8 +253,8 @@ class TcpdumpCapture:
                 if parsed:
                     try:
                         self._packet_queue.put_nowait(parsed)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Dropping tcpdump packet because queue is full: %s", exc)
             self._running = False
 
         threading.Thread(target=_read_loop, daemon=True).start()
