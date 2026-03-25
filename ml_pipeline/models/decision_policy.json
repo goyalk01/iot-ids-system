@@ -1,0 +1,184 @@
+{
+  "type": "probability_threshold_policy",
+  "unknown_label": "UNKNOWN",
+  "global_threshold": 0.3,
+  "class_thresholds": {
+    "BENIGN": 0.77,
+    "Bot": 0.39,
+    "DDoS": 0.3,
+    "DoS GoldenEye": 0.49,
+    "DoS Hulk": 0.55,
+    "DoS Slowhttptest": 0.3,
+    "DoS slowloris": 0.3,
+    "FTP-Patator": 0.3,
+    "PortScan": 0.3,
+    "RARE_ATTACK": 0.3,
+    "SSH-Patator": 0.3,
+    "Web Attack": 0.3
+  },
+  "class_risk_weights": {
+    "BENIGN": 1.0,
+    "Bot": 1.15,
+    "DDoS": 1.15,
+    "DoS GoldenEye": 1.15,
+    "DoS Hulk": 1.15,
+    "DoS Slowhttptest": 1.15,
+    "DoS slowloris": 1.15,
+    "FTP-Patator": 1.15,
+    "PortScan": 1.15,
+    "RARE_ATTACK": 1.15,
+    "SSH-Patator": 1.15,
+    "Web Attack": 1.15
+  },
+  "diagnostics": {
+    "BENIGN": {
+      "threshold": 0.77,
+      "precision": 0.9999,
+      "recall": 0.9985,
+      "utility": 3.4976,
+      "target_precision": 0.6,
+      "min_recall": 0.5,
+      "support": 26469
+    },
+    "Bot": {
+      "threshold": 0.39,
+      "precision": 1.0,
+      "recall": 0.6957,
+      "utility": 3.1957,
+      "target_precision": 0.92,
+      "min_recall": 0.2,
+      "support": 23
+    },
+    "DDoS": {
+      "threshold": 0.3,
+      "precision": 1.0,
+      "recall": 1.0,
+      "utility": 3.5,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 1542
+    },
+    "DoS GoldenEye": {
+      "threshold": 0.49,
+      "precision": 1.0,
+      "recall": 0.9837,
+      "utility": 3.4837,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 123
+    },
+    "DoS Hulk": {
+      "threshold": 0.55,
+      "precision": 0.9991,
+      "recall": 0.9981,
+      "utility": 3.4956,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 2120
+    },
+    "DoS Slowhttptest": {
+      "threshold": 0.3,
+      "precision": 1.0,
+      "recall": 1.0,
+      "utility": 3.5,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 61
+    },
+    "DoS slowloris": {
+      "threshold": 0.3,
+      "precision": 1.0,
+      "recall": 0.9855,
+      "utility": 3.4855,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 69
+    },
+    "FTP-Patator": {
+      "threshold": 0.3,
+      "precision": 1.0,
+      "recall": 0.988,
+      "utility": 3.488,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 83
+    },
+    "PortScan": {
+      "threshold": 0.3,
+      "precision": 0.9949,
+      "recall": 1.0,
+      "utility": 3.4866,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 1748
+    },
+    "RARE_ATTACK": {
+      "threshold": 0.3,
+      "precision": 0.0,
+      "recall": 0.0,
+      "utility": 0.0,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 1
+    },
+    "SSH-Patator": {
+      "threshold": 0.3,
+      "precision": 1.0,
+      "recall": 0.9778,
+      "utility": 3.4778,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 45
+    },
+    "Web Attack": {
+      "threshold": 0.3,
+      "precision": 1.0,
+      "recall": 1.0,
+      "utility": 3.5,
+      "target_precision": 0.82,
+      "min_recall": 0.2,
+      "support": 24
+    }
+  },
+  "benign_labels": [
+    "0",
+    "BENIGN",
+    "Normal",
+    "benign",
+    "normal"
+  ],
+  "feature_schema_hash": "6020792c2d9c9cf8ecf08f41a9dd3c25e83203a73ba8309b956f1fd123bbb633",
+  "feature_names": [
+    "packet_length_variance",
+    "bwd_packet_length_mean",
+    "bwd_packet_length_max",
+    "max_packet_length",
+    "packet_length_mean",
+    "fwd_packet_length_max",
+    "total_fwd_packets",
+    "dst_port",
+    "total_length_fwd_packets",
+    "psh_flag_count",
+    "fwd_iat_std",
+    "flow_iat_std",
+    "init_win_bytes_backward",
+    "min_seg_size_forward",
+    "fwd_iat_mean",
+    "flow_iat_mean",
+    "init_win_bytes_forward",
+    "bwd_packets_per_s",
+    "ack_flag_count",
+    "fwd_iat_min",
+    "active_mean",
+    "bwd_packet_length_min",
+    "fwd_packet_length_min",
+    "fwd_packet_length_mean",
+    "flow_bytes_per_s",
+    "flow_duration",
+    "idle_mean",
+    "flow_iat_max",
+    "min_packet_length",
+    "fwd_packet_length_std"
+  ],
+  "feature_count": 30
+}

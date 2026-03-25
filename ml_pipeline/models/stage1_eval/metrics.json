@@ -1,0 +1,122 @@
+{
+  "f1_macro": 0.6653,
+  "balanced_accuracy": 0.9979,
+  "precision_macro": 0.6653,
+  "recall_macro": 0.6653,
+  "accuracy": 0.9984,
+  "f1_weighted": 0.9988,
+  "precision_weighted": 0.9991,
+  "recall_weighted": 0.9984,
+  "ids_warnings": {
+    "accuracy_misleading": true,
+    "minority_class_failure": true,
+    "weighted_macro_gap": 0.3335,
+    "accuracy_macro_gap": 0.3331,
+    "rare_classes": [
+      "UNKNOWN"
+    ],
+    "high_fnr_classes": [],
+    "high_fpr_classes": []
+  },
+  "confusion_matrix": [
+    [
+      9704,
+      8,
+      20
+    ],
+    [
+      39,
+      44055,
+      20
+    ],
+    [
+      0,
+      0,
+      0
+    ]
+  ],
+  "confusion_labels": [
+    "ATTACK",
+    "BENIGN",
+    "UNKNOWN"
+  ],
+  "confusion_matrix_normalized": [
+    [
+      0.9971,
+      0.0008,
+      0.0021
+    ],
+    [
+      0.0009,
+      0.9987,
+      0.0005
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ]
+  ],
+  "per_class_metrics": {
+    "ATTACK": {
+      "precision": 0.9959971261418454,
+      "recall": 0.9971228935470613,
+      "f1-score": 0.9965596919127087,
+      "support": 9732.0
+    },
+    "BENIGN": {
+      "precision": 0.9998184417765472,
+      "recall": 0.9986625561046379,
+      "f1-score": 0.9992401646687912,
+      "support": 44114.0
+    },
+    "UNKNOWN": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1-score": 0.0,
+      "support": 0.0
+    },
+    "macro avg": {
+      "precision": 0.6652718559727976,
+      "recall": 0.6652618165505664,
+      "f1-score": 0.6652666188605,
+      "support": 53846.0
+    },
+    "weighted avg": {
+      "precision": 0.9991277861334741,
+      "recall": 0.998384281097946,
+      "f1-score": 0.9987557022971721,
+      "support": 53846.0
+    }
+  },
+  "attack_level": {
+    "tp": 9704,
+    "fp": 39,
+    "fn": 28,
+    "tn": 44075,
+    "fpr": 0.0009,
+    "fnr": 0.0029
+  },
+  "per_class_error_rates": {
+    "ATTACK": {
+      "fpr": 0.0009,
+      "fnr": 0.0029
+    },
+    "BENIGN": {
+      "fpr": 0.0008,
+      "fnr": 0.0013
+    },
+    "UNKNOWN": {
+      "fpr": 0.0007,
+      "fnr": 0.0
+    }
+  },
+  "decision_policy_used": true,
+  "unknown_rate": 0.0007,
+  "confidence_summary": {
+    "mean": 0.997,
+    "p10": 0.9967,
+    "p50": 1.0,
+    "p90": 1.0
+  }
+}

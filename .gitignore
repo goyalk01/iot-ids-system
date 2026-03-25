@@ -76,16 +76,16 @@ data/*
 !data/README.md
 
 # Keep placeholder file but ignore generated model artifacts
-ml_pipeline/models/*
-!ml_pipeline/models/.gitkeep
+# ml_pipeline/models/*
+# !ml_pipeline/models/.gitkeep
 
 # Model / serialization formats
-*.pkl
-*.joblib
-*.onnx
-*.h5
-*.pt
-*.ckpt
+# *.pkl
+# *.joblib
+# *.onnx
+# *.h5
+# *.pt
+# *.ckpt
 
 # Local DB artifacts
 data/*.db
